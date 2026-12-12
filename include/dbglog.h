@@ -6,7 +6,7 @@
 /* A small ring of events, to diagnose Bluetooth DS4 and fake Wiimote problems
  * on the console. Holding Share + Options on a Bluetooth DS4 saves it to the
  * NAND (the light bar flashes green), and ds4pair copies it to the SD card.
- * .tools/dbglog.py decodes it. */
+ * tools/dbglog.py decodes it. */
 #define DBGLOG_PATH "/shared2/sys/ds4wiibt.log"
 
 enum {
