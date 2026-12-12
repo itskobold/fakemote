@@ -1,5 +1,6 @@
 #include "hci.h"
 #include "injmessage.h"
+#include "dbglog.h"
 #include "l2cap.h"
 #include "syscalls.h"
 #include "utils.h"
@@ -28,8 +29,10 @@ int injmessage_init_heap(void)
 static inline injmessage *injmessage_alloc(void **data, u16 size)
 {
     injmessage *msg = os_heap_alloc(injmessages_heap_id, sizeof(injmessage) + size);
-    if (!msg)
+    if (!msg) {
+        dbglog(DL_INJECT_FAIL, 0, size, 0);
         return NULL;
+    }
     msg->size = size;
     *data = msg->data;
     return msg;
@@ -58,6 +61,8 @@ static injmessage *alloc_hci_event_msg(void **event_payload, u8 event, u8 event_
     /* Fill the header */
     hdr->event = event;
     hdr->length = event_size;
+    if (event != 0x13)
+        dbglog(DL_INJECT, event, 0, 0);
     *event_payload = (u8 *)hdr + sizeof(*hdr);
 
     return msg;

@@ -1,0 +1,78 @@
+#include "dbglog.h"
+#include "syscalls.h"
+#include "utils.h"
+
+#define DBGLOG_ENTRIES 96
+#define DBGLOG_MAGIC   0x4453344C /* "DS4L" */
+
+static struct {
+    u32 magic;
+    u32 next;  /* total events logged: the oldest is at next % DBGLOG_ENTRIES once full */
+    u32 now;   /* ticks (5 ms) when saved */
+    u32 saves;
+    u32 reserved[4];
+    struct {
+        u16 t; /* 20 ms units */
+        u8 code;
+        u8 a;
+        u16 b;
+        u16 c;
+    } e[DBGLOG_ENTRIES];
+} dlog ATTRIBUTE_ALIGN(32);
+
+static u32 ticks;
+
+void dbglog(u8 code, u8 a, u16 b, u16 c)
+{
+    int i = dlog.next % DBGLOG_ENTRIES;
+
+    dlog.e[i].t = ticks / 4;
+    dlog.e[i].code = code;
+    dlog.e[i].a = a;
+    dlog.e[i].b = b;
+    dlog.e[i].c = c;
+    dlog.next++;
+}
+
+void dbglog_tick(void)
+{
+    ticks++;
+}
+
+void dbglog_create_file(void)
+{
+    /* ISFS CreateFile: owner, group, path, permissions (read+write for all) */
+    static struct {
+        u32 owner;
+        u16 group;
+        char path[64];
+        u8 perm[3];
+        u8 attributes;
+        u8 pad[2];
+    } attr ATTRIBUTE_ALIGN(32) = { .path = DBGLOG_PATH, .perm = { 3, 3, 3 } };
+    int fd = os_open("/dev/fs", 0);
+
+    if (fd < 0)
+        return;
+    os_ioctl(fd, 9, &attr, sizeof(attr), NULL, 0); /* fails harmlessly if it exists */
+    os_close(fd);
+}
+
+int dbglog_save(void)
+{
+    int fd, ret;
+
+    dlog.magic = DBGLOG_MAGIC;
+    dlog.now = ticks;
+    dlog.saves++;
+    os_sync_after_write(&dlog, sizeof(dlog));
+    fd = os_open(DBGLOG_PATH, IOS_OPEN_WRITE);
+    if (fd < 0)
+        ret = fd;
+    else {
+        ret = os_write(fd, &dlog, sizeof(dlog));
+        os_close(fd);
+    }
+    dbglog(DL_SAVED, 0, ret, 0);
+    return ret;
+}

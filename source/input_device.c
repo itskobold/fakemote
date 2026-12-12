@@ -1,4 +1,6 @@
 #include "input_device.h"
+#include "bt_ds4.h"
+#include "dbglog.h"
 #include "button_map.h"
 #include "egc.h"
 #include "fake_wiimote.h"
@@ -28,6 +30,8 @@ static const struct {
 		[EGC_GAMEPAD_BUTTON_START] = WIIMOTE_BUTTON_PLUS,
 		[EGC_GAMEPAD_BUTTON_BACK] = WIIMOTE_BUTTON_MINUS,
 		[EGC_GAMEPAD_BUTTON_LEFT_STICK] = WIIMOTE_BUTTON_HOME,
+		[EGC_GAMEPAD_BUTTON_GUIDE] = WIIMOTE_BUTTON_HOME,
+		[EGC_GAMEPAD_BUTTON_TOUCHPAD] = WIIMOTE_BUTTON_A,
 	},
 	.nunchuk_button_map = {
 		[EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = NUNCHUK_BUTTON_C,
@@ -53,6 +57,8 @@ static const struct {
 		[EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_R,
 		[EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_L,
 		[EGC_GAMEPAD_BUTTON_LEFT_STICK] = CLASSIC_CTRL_BUTTON_HOME,
+		[EGC_GAMEPAD_BUTTON_GUIDE] = CLASSIC_CTRL_BUTTON_HOME,
+		[EGC_GAMEPAD_BUTTON_TOUCHPAD] = CLASSIC_CTRL_BUTTON_A,
 	},
 	.classic_analog_axis_map = {
 		[EGC_GAMEPAD_AXIS_LEFTX] = BM_CLASSIC_ANALOG_AXIS_LEFT_X,
@@ -86,7 +92,84 @@ static struct input_device_t {
     bool switch_ir_emu_mode;
     u8 extension;
     u8 ir_emu_mode_idx;
+    /* Roll from the accelerometer, to rotate the IR dots: smoothed gravity
+     * along the Wiimote's X and Z axes, and the last usable sin/cos (Q12) */
+    s32 roll_x, roll_z;
+    s16 roll_sin, roll_cos;
 } input_devices[MAX_INPUT_DEVS];
+
+/* EGC accelerometer units (EGC_ACCELEROMETER_RES_PER_G per g, signed) to the
+ * Wiimote's 10-bit unsigned values, using the calibration its EEPROM reports */
+static u16 accel_egc_to_wiimote(s16 v)
+{
+    int w = ACCEL_ZERO_G + (int)v * (ACCEL_ONE_G - ACCEL_ZERO_G) / EGC_ACCELEROMETER_RES_PER_G;
+    if (w < 0)
+        return 0;
+    if (w > 0x3FF)
+        return 0x3FF;
+    return w;
+}
+
+static u32 isqrt(u32 v)
+{
+    u32 r = 0, bit = 1u << 30;
+
+    while (bit > v)
+        bit >>= 2;
+    while (bit) {
+        if (v >= r + bit) {
+            v -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* Turn the IR dots as a real Wiimote's camera would see them when the
+ * controller is rolled, so the pointer turns with the controller. Gravity
+ * along the Wiimote's X axis (positive to its left) and Z axis (up out of its
+ * face) gives the roll; rolled clockwise as seen from behind, the camera's
+ * picture turns anticlockwise around its centre. */
+static void rotate_ir_dots(input_device_t *input_device, const egc_accelerometer_t *acc,
+                           struct ir_dot_t ir_dots[static IR_MAX_DOTS])
+{
+    s32 r;
+
+    /* Smooth out the accelerometer's noise */
+    input_device->roll_x += (acc->x - input_device->roll_x) / 4;
+    input_device->roll_z += (acc->z - input_device->roll_z) / 4;
+
+    /* Pointing almost straight up or down there is no roll to measure: keep
+     * the last one */
+    r = isqrt((u32)(input_device->roll_x * input_device->roll_x) +
+              (u32)(input_device->roll_z * input_device->roll_z));
+    if (r >= EGC_ACCELEROMETER_RES_PER_G / 3) {
+        input_device->roll_sin = input_device->roll_x * 4096 / r;
+        input_device->roll_cos = input_device->roll_z * 4096 / r;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        s32 dx, dy, x, y;
+
+        if (ir_dots[i].y >= 1023)
+            continue;
+        dx = (s32)ir_dots[i].x - IR_CENTER_X;
+        dy = (s32)ir_dots[i].y - IR_CENTER_Y;
+        x = IR_CENTER_X + (dx * input_device->roll_cos - dy * input_device->roll_sin) / 4096;
+        y = IR_CENTER_Y + (dx * input_device->roll_sin + dy * input_device->roll_cos) / 4096;
+        /* Out of the camera's view */
+        if (x < 0 || x > 1023 || y < 0 || y > 767) {
+            ir_dots[i].x = 1023;
+            ir_dots[i].y = 1023;
+        } else {
+            ir_dots[i].x = x;
+            ir_dots[i].y = y;
+        }
+    }
+}
 
 static inline bool has_button(egc_input_device_t *device, egc_gamepad_button_e button)
 {
@@ -113,11 +196,21 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
     for (int i = 0; i < ARRAY_SIZE(input_devices); i++) {
         if (!input_devices[i].device) {
             input_devices[i].device = device;
+            dbglog(DL_INPUT_ADD, i, 0, 0);
             /* No assigned fake Wiimote yet */
             input_devices[i].assigned_wiimote = NULL;
             input_devices[i].reconnect_delay = 0;
             input_devices[i].extension = WIIMOTE_EXT_NUNCHUK;
-            input_devices[i].ir_emu_mode_idx = BM_IR_EMULATION_MODE_DIRECT;
+            /* An index into ir_emu_modes[]: start with the touchpad if there is one */
+            input_devices[i].ir_emu_mode_idx = 0;
+            if (device->desc->num_touch_points == 0)
+                input_devices[i].ir_emu_mode_idx = 1;
+            bm_ir_emulation_state_reset(&input_devices[i].ir_emu_state);
+            /* Level until the accelerometer says otherwise */
+            input_devices[i].roll_x = 0;
+            input_devices[i].roll_z = EGC_ACCELEROMETER_RES_PER_G;
+            input_devices[i].roll_sin = 0;
+            input_devices[i].roll_cos = 4096;
 
             if (has_button(device, EGC_GAMEPAD_BUTTON_LEFT_STICK) &&
                 has_button(device, EGC_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
@@ -148,6 +241,8 @@ void input_device_handle_removed(egc_input_device_t *device, void *userdata)
         return;
 
     fake_wiimote_t *wiimote = input_device->assigned_wiimote;
+
+    dbglog(DL_INPUT_REMOVE, input_device - input_devices, wiimote != NULL, 0);
 
     /* Check and disconnect if a fake wiimote is assigned to this input device */
     if (wiimote) {
@@ -192,8 +287,21 @@ void input_device_release_wiimote(input_device_t *input_device)
     egc_input_device_suspend(input_device->device);
 }
 
+void input_device_host_disconnected(input_device_t *input_device)
+{
+    if (input_device->device->connection == EGC_CONNECTION_BT)
+        bt_ds4_disconnect_device(input_device->device);
+}
+
 int input_device_resume(input_device_t *input_device)
 {
+    /* Connected with its extension (a Nunchuk unless switched) already attached,
+     * as a Wiimote with one plugged in would be */
+    if (input_device->assigned_wiimote)
+        fake_wiimote_set_extension(input_device->assigned_wiimote, input_device->extension);
+    /* egc_input_device_resume() asks the USB backend for the device descriptor */
+    if (input_device->device->connection == EGC_CONNECTION_BT)
+        return bt_ds4_resume(input_device->device);
     return egc_input_device_resume(input_device->device);
 }
 
@@ -234,7 +342,7 @@ bool input_device_report_input(input_device_t *input_device)
         input_device->ir_emu_mode_idx =
             (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
         /* Direct mode is only supported if we have a touchpad */
-        if (input_device->ir_emu_mode_idx == BM_IR_EMULATION_MODE_DIRECT &&
+        if (ir_emu_modes[input_device->ir_emu_mode_idx] == BM_IR_EMULATION_MODE_DIRECT &&
             input_device->device->desc->num_touch_points == 0) {
             input_device->ir_emu_mode_idx =
                 (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
@@ -248,9 +356,10 @@ bool input_device_report_input(input_device_t *input_device)
     }
 
     if (input_device->device->desc->num_accelerometers > 0) {
-        fake_wiimote_report_accelerometer(wiimote, input->gamepad.accelerometer[0].x,
-                                          input->gamepad.accelerometer[0].y,
-                                          input->gamepad.accelerometer[0].z);
+        fake_wiimote_report_accelerometer(wiimote,
+                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].x),
+                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].y),
+                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].z));
     }
 
     ir_emu_mode = ir_emu_modes[input_device->ir_emu_mode_idx];
@@ -264,6 +373,8 @@ bool input_device_report_input(input_device_t *input_device)
             bm_map_ir_analog_axis(ir_emu_mode, &input_device->ir_emu_state, EGC_GAMEPAD_AXIS_COUNT,
                                   input->gamepad.axes, ir_analog_axis_map, ir_dots);
         }
+        if (input_device->device->desc->num_accelerometers > 0)
+            rotate_ir_dots(input_device, &input->gamepad.accelerometer[0], ir_dots);
     }
 
     fake_wiimote_report_ir_dots(wiimote, ir_dots);

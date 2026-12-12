@@ -31,6 +31,8 @@ input_device_t *input_device_get_unassigned(void);
 void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *wiimote);
 void input_device_release_wiimote(input_device_t *input_device);
 
+/* The software stack disconnected the fake Wiimote of this input device */
+void input_device_host_disconnected(input_device_t *input_device);
 int input_device_resume(input_device_t *input_device);
 int input_device_suspend(input_device_t *input_device);
 int input_device_set_leds(input_device_t *input_device, int leds);

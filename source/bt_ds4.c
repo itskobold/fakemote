@@ -1,0 +1,1432 @@
+/*
+ * DualShock 4 controllers connected over Bluetooth. See bt_ds4.h.
+ *
+ * The DS4 pages the Wii when its PS button is pressed. We take over its
+ * connection at the HCI level, before the software stack sees it:
+ *  - its Connection Request is answered by us (Accept_Connection_Request), and
+ *    its Link Key Request with the all-zero key ds4pair gave it;
+ *  - every HCI event and ACL packet that belongs to it is consumed here, so the
+ *    software stack never learns about the connection;
+ *  - over that connection we speak L2CAP ourselves: the DS4 opens SDP (or the
+ *    HID channels), we open HID control and interrupt, and read its input
+ *    reports from the interrupt channel;
+ *  - the controller is then handed to the fake Wiimote layer as an EGC input
+ *    device, like a DS4 connected over USB.
+ *
+ * Our own HCI commands never overlap a command of the software stack: we only
+ * send one when the stack has none outstanding, and the stack's next command is
+ * held back (by main.c) until ours completes.
+ *
+ * Packets are parsed byte by byte (no structs or bitfields), so this file
+ * behaves the same on the big-endian Starlet and in a host test.
+ */
+#include <string.h>
+
+#include "bt_ds4.h"
+#include "dbglog.h"
+#include "driver_api.h"
+#include "input_device.h"
+#include "utils.h"
+
+/* HCI event codes */
+#define EV_CON_COMPL                    0x03
+#define EV_CON_REQ                      0x04
+#define EV_DISCON_COMPL                 0x05
+#define EV_AUTH_COMPL                   0x06
+#define EV_REMOTE_NAME_REQ_COMPL        0x07
+#define EV_ENCRYPTION_CHANGE            0x08
+#define EV_CHANGE_CON_LINK_KEY_COMPL    0x09
+#define EV_MASTER_LINK_KEY_COMPL        0x0A
+#define EV_READ_REMOTE_FEATURES_COMPL   0x0B
+#define EV_READ_REMOTE_VER_INFO_COMPL   0x0C
+#define EV_QOS_SETUP_COMPL              0x0D
+#define EV_COMMAND_COMPL                0x0E
+#define EV_COMMAND_STATUS               0x0F
+#define EV_FLUSH_OCCUR                  0x11
+#define EV_ROLE_CHANGE                  0x12
+#define EV_NUM_COMPL_PKTS               0x13
+#define EV_MODE_CHANGE                  0x14
+#define EV_PIN_CODE_REQ                 0x16
+#define EV_LINK_KEY_REQ                 0x17
+#define EV_LINK_KEY_NOTIFICATION        0x18
+#define EV_MAX_SLOT_CHANGE              0x1B
+#define EV_READ_CLOCK_OFFSET_COMPL      0x1C
+#define EV_CON_PKT_TYPE_CHANGED         0x1D
+#define EV_QOS_VIOLATION                0x1E
+#define EV_PAGE_SCAN_MODE_CHANGE        0x1F
+#define EV_PAGE_SCAN_REP_MODE_CHANGE    0x20
+#define EV_FLOW_SPECIFICATION_COMPL     0x21
+#define EV_READ_REMOTE_EXT_FEATURES     0x23
+#define EV_SCO_CON_COMPL                0x2C
+#define EV_SCO_CON_CHANGED              0x2D
+#define EV_SNIFF_SUBRATING              0x2E
+#define EV_ENCRYPTION_KEY_REFRESH       0x30
+#define EV_IO_CAPABILITY_REQ            0x31
+#define EV_IO_CAPABILITY_RSP            0x32
+#define EV_USER_CONFIRM_REQ             0x33
+#define EV_USER_PASSKEY_REQ             0x34
+#define EV_REMOTE_OOB_DATA_REQ          0x35
+#define EV_SIMPLE_PAIRING_COMPL         0x36
+#define EV_LINK_SUPERVISION_TO_CHANGED  0x38
+#define EV_ENHANCED_FLUSH_COMPL         0x39
+#define EV_USER_PASSKEY_NOTIFICATION    0x3B
+#define EV_KEYPRESS_NOTIFICATION        0x3C
+#define EV_REMOTE_HOST_FEATURES         0x3D
+
+/* HCI commands we send */
+#define OP_DISCONNECT           0x0406
+#define OP_ACCEPT_CON           0x0409
+#define OP_REJECT_CON           0x040A
+#define OP_LINK_KEY_REPLY       0x040B
+#define OP_PIN_CODE_NEG_REPLY   0x040E
+#define OP_WRITE_LINK_SUPERVISION_TIMEOUT 0x0C37
+/* If the console stops answering (its Bluetooth module is reset when the IOS
+ * is reloaded, without telling anyone), the DS4 gives up after this long and
+ * can reconnect. Its default is 20 s, during which it is stuck. 2 s, in slots. */
+#define DS4_LINK_SUPERVISION_TIMEOUT 0x0C80
+
+#define HCI_LINK_ACL            0x01
+#define HCI_ROLE_MASTER         0x00
+#define HCI_ERR_LIMITED_RESOURCES 0x0D
+#define HCI_ERR_REMOTE_USER_TERMINATED 0x13
+
+/* ACL packet boundary flags */
+#define ACL_PB_CONTINUE         0x1
+#define ACL_PB_START            0x2
+
+/* L2CAP */
+#define L2CAP_SIGNAL_CID        0x0001
+#define L2CAP_CMD_REJECT        0x01
+#define L2CAP_CONNECT_REQ       0x02
+#define L2CAP_CONNECT_RSP       0x03
+#define L2CAP_CONFIG_REQ        0x04
+#define L2CAP_CONFIG_RSP        0x05
+#define L2CAP_DISCONNECT_REQ    0x06
+#define L2CAP_DISCONNECT_RSP    0x07
+#define L2CAP_ECHO_REQ          0x08
+#define L2CAP_ECHO_RSP          0x09
+#define L2CAP_INFO_REQ          0x0A
+#define L2CAP_INFO_RSP          0x0B
+#define L2CAP_CONN_SUCCESS      0x0000
+#define L2CAP_CONN_PENDING      0x0001
+#define L2CAP_CONN_BAD_PSM      0x0002
+#define L2CAP_CONN_NO_RESOURCES 0x0004
+#define L2CAP_OPT_MTU           0x01
+#define L2CAP_OUR_MTU           672
+
+/* HID over L2CAP */
+#define HIDP_GET_REPORT_FEATURE 0x43
+#define HIDP_CONTROL_UNPLUG     0x15
+#define HIDP_DATA_INPUT         0xA1
+#define HIDP_DATA_OUTPUT        0xA2
+
+/* DS4 */
+#define DS4_VID                 0x054c
+#define DS4_PID                 0x05c4
+#define DS4_REPORT_FULL         0x11
+#define DS4_REPORT_BASIC        0x01
+#define DS4_FEATURE_CALIBRATION 0x05 /* reading it switches the DS4 to full reports */
+#define DS4_OUTPUT_LEN          78   /* report 0x11, CRC included */
+#define DS4_TOUCHPAD_W          1920
+#define DS4_TOUCHPAD_H          940
+#define DS4_ACC_RES_PER_G       8192
+
+/* Timings, in ticks of 5 ms */
+#define ACCEPT_TIMEOUT          (5 * 200)  /* Connection Request to Connection Complete */
+#define SETUP_TIMEOUT           (10 * 200) /* connection to working HID channels */
+#define HCI_COMMAND_TIMEOUT     (2 * 200)
+#define HOST_COMMAND_TIMEOUT    (1 * 200)
+#define ACL_COMPLETION_TIMEOUT  (1 * 200)
+#define MAX_ACL_IN_FLIGHT       2
+
+#define RX_BUFFER_SIZE          128
+
+enum { CH_SDP, CH_CTRL, CH_INTR, NUM_CHANNELS };
+static const u16 channel_psm[NUM_CHANNELS] = { 0x0001, 0x0011, 0x0013 };
+
+enum {
+    CH_CLOSED,
+    CH_WAIT_CONNECT_RSP, /* we asked to open it */
+    CH_CONFIG,           /* open, configuring */
+    CH_OPEN,
+    CH_WAIT_DISCONNECT_RSP,
+};
+
+typedef struct {
+    u8 state;
+    bool by_us;              /* we opened it */
+    bool local_config_done;  /* the DS4 accepted our configuration */
+    bool remote_config_done; /* we accepted the DS4's configuration */
+    bool config_retried;
+    u16 lcid;                /* our channel id */
+    u16 rcid;                /* the DS4's */
+} channel_t;
+
+enum { CONN_FREE, CONN_ACCEPTING, CONN_CONNECTED };
+
+typedef struct {
+    egc_input_device_t device; /* first, for its alignment */
+    u8 state;
+    u8 bdaddr[6]; /* HCI (little-endian) order */
+    u16 handle;
+    u32 ticks;    /* since the Connection Request / Connection Complete */
+    bool disconnecting;
+    channel_t ch[NUM_CHANNELS];
+    u16 abandoned_lcid; /* our request that lost a race with the DS4's own */
+    bool hid_up;
+    bool device_added;
+    bool got_input;
+    u8 led[3];
+    u8 rumble;
+    bool output_dirty;
+    u8 acl_in_flight;
+    u32 acl_wait_ticks;
+    u8 rx[RX_BUFFER_SIZE];
+    u16 rx_len, rx_total;
+} conn_t;
+
+static u8 listed[BT_DS4_MAX_LISTED][6]; /* HCI order */
+static int num_listed;
+
+static conn_t conns[BT_DS4_MAX_CONNECTIONS];
+static u16 next_lcid;
+static u8 next_ident;
+
+/* Connections from before this IOS was loaded (their controller still thinks
+ * it's connected): we disconnect them, and swallow what they send meanwhile */
+#define MAX_STALE_HANDLES 2
+static u16 stale_handles[MAX_STALE_HANDLES];
+static u8 next_stale;
+
+/* Ticks a software stack's HCI_Reset has been held while our DS4s disconnect */
+#define RESET_HOLD_TIMEOUT (1 * 200)
+static u16 reset_hold_ticks;
+
+/* Our HCI commands, sent one at a time */
+#define CMD_QUEUE_SIZE 6
+#define CMD_MAX_LEN    32
+static struct {
+    u16 len;
+    u8 data[CMD_MAX_LEN];
+} cmd_queue[CMD_QUEUE_SIZE];
+static int cmd_head, cmd_count;
+static u16 cmd_in_flight;     /* opcode, 0 if none */
+static u32 cmd_in_flight_ticks;
+static u16 host_cmd_in_flight; /* opcode of the software stack's command, 0 if none */
+static u32 host_cmd_ticks;
+
+/* Same as the USB DS4 driver */
+static const egc_device_description_t ds4_description = {
+    .vendor_id = DS4_VID,
+    .product_id = DS4_PID,
+    .available_buttons =
+        BIT(EGC_GAMEPAD_BUTTON_DPAD_UP) | BIT(EGC_GAMEPAD_BUTTON_DPAD_DOWN) |
+        BIT(EGC_GAMEPAD_BUTTON_DPAD_LEFT) | BIT(EGC_GAMEPAD_BUTTON_DPAD_RIGHT) |
+        BIT(EGC_GAMEPAD_BUTTON_NORTH) | BIT(EGC_GAMEPAD_BUTTON_EAST) |
+        BIT(EGC_GAMEPAD_BUTTON_SOUTH) | BIT(EGC_GAMEPAD_BUTTON_WEST) |
+        BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER) |
+        BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1) |
+        BIT(EGC_GAMEPAD_BUTTON_BACK) | BIT(EGC_GAMEPAD_BUTTON_START) |
+        BIT(EGC_GAMEPAD_BUTTON_GUIDE) | BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK) |
+        BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK) | BIT(EGC_GAMEPAD_BUTTON_TOUCHPAD),
+    .available_axes = BIT(EGC_GAMEPAD_AXIS_LEFTX) | BIT(EGC_GAMEPAD_AXIS_LEFTY) |
+                      BIT(EGC_GAMEPAD_AXIS_RIGHTX) | BIT(EGC_GAMEPAD_AXIS_RIGHTY),
+    .type = EGC_DEVICE_TYPE_GAMEPAD,
+    .num_touch_points = 2,
+    .num_leds = 4,
+    .num_accelerometers = 1,
+    .has_rumble = true,
+};
+
+static const egc_device_driver_t bt_ds4_driver;
+
+/* ---- helpers ---- */
+
+static inline u16 rd16(const u8 *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static inline void wr16(u8 *p, u16 v)
+{
+    p[0] = v & 0xff;
+    p[1] = v >> 8;
+}
+
+#if DEBUG
+#define log_bdaddr(what, bdaddr)                                                                   \
+    LOG_DEBUG("BT DS4 %02x:%02x:%02x:%02x:%02x:%02x: %s\n", (bdaddr)[5], (bdaddr)[4], (bdaddr)[3], \
+              (bdaddr)[2], (bdaddr)[1], (bdaddr)[0], what)
+#else
+#define log_bdaddr(what, bdaddr) (void)(bdaddr)
+#endif
+
+static bool is_stale(u16 handle)
+{
+    for (int i = 0; i < MAX_STALE_HANDLES; i++)
+        if (stale_handles[i] == handle + 1) /* 0: free */
+            return true;
+    return false;
+}
+
+static bool is_listed(const u8 *bdaddr)
+{
+    for (int i = 0; i < num_listed; i++)
+        if (memcmp(listed[i], bdaddr, 6) == 0)
+            return true;
+    return false;
+}
+
+static conn_t *conn_by_bdaddr(const u8 *bdaddr)
+{
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+        if (conns[i].state != CONN_FREE && memcmp(conns[i].bdaddr, bdaddr, 6) == 0)
+            return &conns[i];
+    return NULL;
+}
+
+static conn_t *conn_by_handle(u16 handle)
+{
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+        if (conns[i].state == CONN_CONNECTED && conns[i].handle == handle)
+            return &conns[i];
+    return NULL;
+}
+
+static conn_t *conn_by_device(egc_input_device_t *device)
+{
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+        if (&conns[i].device == device)
+            return &conns[i];
+    return NULL;
+}
+
+static void conn_clear(conn_t *conn)
+{
+    memset(conn, 0, sizeof(*conn));
+}
+
+static conn_t *conn_alloc(const u8 *bdaddr)
+{
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++) {
+        if (conns[i].state == CONN_FREE) {
+            conn_clear(&conns[i]);
+            memcpy(conns[i].bdaddr, bdaddr, 6);
+            return &conns[i];
+        }
+    }
+    return NULL;
+}
+
+/* The connection is gone: tell the fake Wiimote layer and forget it */
+static void conn_teardown(conn_t *conn)
+{
+    log_bdaddr("disconnected", conn->bdaddr);
+    dbglog(DL_DS4_DOWN, conn - conns, conn->device_added, 0);
+    if (conn->device_added) {
+        conn->device_added = false;
+        input_device_handle_removed(&conn->device, NULL);
+    }
+    conn_clear(conn);
+}
+
+/* ---- our HCI commands ---- */
+
+static void try_send_hci_command(void)
+{
+    if (cmd_in_flight || host_cmd_in_flight || cmd_count == 0)
+        return;
+    if (bt_ds4_platform_send_hci_command(cmd_queue[cmd_head].data, cmd_queue[cmd_head].len) < 0)
+        return; /* retried on the next tick */
+    cmd_in_flight = rd16(cmd_queue[cmd_head].data);
+    cmd_in_flight_ticks = 0;
+    dbglog(DL_DS4_CMD, 0, cmd_in_flight, 0);
+    cmd_head = (cmd_head + 1) % CMD_QUEUE_SIZE;
+    cmd_count--;
+}
+
+static void queue_hci_command(u16 opcode, const void *params, u8 plen)
+{
+    if (cmd_count == CMD_QUEUE_SIZE || 3 + plen > CMD_MAX_LEN) {
+        LOG_DEBUG("BT DS4: HCI command 0x%04x dropped\n", opcode);
+        return;
+    }
+    int i = (cmd_head + cmd_count) % CMD_QUEUE_SIZE;
+    wr16(cmd_queue[i].data, opcode);
+    cmd_queue[i].data[2] = plen;
+    memcpy(cmd_queue[i].data + 3, params, plen);
+    cmd_queue[i].len = 3 + plen;
+    cmd_count++;
+    try_send_hci_command();
+}
+
+static void queue_disconnect(conn_t *conn, u8 reason)
+{
+    u8 p[3];
+    wr16(p, conn->handle);
+    p[2] = reason;
+    conn->disconnecting = true;
+    queue_hci_command(OP_DISCONNECT, p, sizeof(p));
+}
+
+static void queue_reject(const u8 *bdaddr, u8 reason)
+{
+    u8 p[7];
+    memcpy(p, bdaddr, 6);
+    p[6] = reason;
+    queue_hci_command(OP_REJECT_CON, p, sizeof(p));
+}
+
+/* A Command Complete / Status for opcode: true if it answered our command */
+static bool handle_command_done(u16 opcode)
+{
+    if (opcode != 0 && opcode == cmd_in_flight) {
+        cmd_in_flight = 0;
+        bt_ds4_platform_release_held_commands();
+        return true;
+    }
+    if (opcode != 0 && opcode == host_cmd_in_flight) {
+        host_cmd_in_flight = 0;
+        try_send_hci_command();
+    }
+    return false;
+}
+
+/* ---- L2CAP ---- */
+
+static int send_l2cap(conn_t *conn, u16 cid, const u8 *data, u16 len)
+{
+    u8 buf[8 + 1 + DS4_OUTPUT_LEN];
+
+    if (len > sizeof(buf) - 8)
+        return -1;
+    wr16(buf, conn->handle | (ACL_PB_START << 12));
+    wr16(buf + 2, len + 4);
+    wr16(buf + 4, len);
+    wr16(buf + 6, cid);
+    memcpy(buf + 8, data, len);
+    if (bt_ds4_platform_send_acl(buf, len + 8) < 0)
+        return -1;
+    if (conn->acl_in_flight++ == 0)
+        conn->acl_wait_ticks = 0;
+    return 0;
+}
+
+static void send_signal(conn_t *conn, u8 code, u8 ident, const u8 *data, u16 len)
+{
+    u8 buf[4 + 16];
+
+    if (len > sizeof(buf) - 4)
+        return;
+    buf[0] = code;
+    buf[1] = ident;
+    wr16(buf + 2, len);
+    memcpy(buf + 4, data, len);
+    send_l2cap(conn, L2CAP_SIGNAL_CID, buf, len + 4);
+}
+
+static u8 new_ident(void)
+{
+    if (++next_ident == 0)
+        next_ident = 1;
+    return next_ident;
+}
+
+static u16 new_lcid(void)
+{
+    if (next_lcid < 0x0040 || next_lcid == 0xffff)
+        next_lcid = 0x0040;
+    return next_lcid++;
+}
+
+static channel_t *channel_by_lcid(conn_t *conn, u16 lcid)
+{
+    for (int i = 0; i < NUM_CHANNELS; i++)
+        if (conn->ch[i].state != CH_CLOSED && conn->ch[i].lcid == lcid)
+            return &conn->ch[i];
+    return NULL;
+}
+
+static void send_config_req(conn_t *conn, channel_t *ch, bool with_mtu)
+{
+    u8 p[8];
+    wr16(p, ch->rcid);
+    wr16(p + 2, 0); /* flags */
+    p[4] = L2CAP_OPT_MTU;
+    p[5] = 2;
+    wr16(p + 6, L2CAP_OUR_MTU);
+    send_signal(conn, L2CAP_CONFIG_REQ, new_ident(), p, with_mtu ? 8 : 4);
+}
+
+static void open_channel(conn_t *conn, int idx)
+{
+    channel_t *ch = &conn->ch[idx];
+    u8 p[4];
+
+    memset(ch, 0, sizeof(*ch));
+    ch->state = CH_WAIT_CONNECT_RSP;
+    ch->by_us = true;
+    ch->lcid = new_lcid();
+    wr16(p, channel_psm[idx]);
+    wr16(p + 2, ch->lcid);
+    send_signal(conn, L2CAP_CONNECT_REQ, new_ident(), p, sizeof(p));
+}
+
+static void close_channel(conn_t *conn, int idx)
+{
+    memset(&conn->ch[idx], 0, sizeof(conn->ch[idx]));
+    /* Without both HID channels there is no controller */
+    if (idx != CH_SDP && conn->hid_up) {
+        conn->hid_up = false;
+        if (conn->device_added) {
+            conn->device_added = false;
+            input_device_handle_removed(&conn->device, NULL);
+        }
+        log_bdaddr("HID channel closed", conn->bdaddr);
+    }
+}
+
+static void hid_start(conn_t *conn);
+
+static void check_channel_open(conn_t *conn, int idx)
+{
+    channel_t *ch = &conn->ch[idx];
+
+    if (ch->state != CH_CONFIG || !ch->local_config_done || !ch->remote_config_done)
+        return;
+    ch->state = CH_OPEN;
+    LOG_DEBUG("BT DS4: channel 0x%x open\n", channel_psm[idx]);
+
+    /* The DS4 opens SDP and waits for us to open the HID channels. If it opens
+     * HID control itself, it opens interrupt too. */
+    if (idx == CH_SDP && conn->ch[CH_CTRL].state == CH_CLOSED)
+        open_channel(conn, CH_CTRL);
+    else if (idx == CH_CTRL && ch->by_us && conn->ch[CH_INTR].state == CH_CLOSED)
+        open_channel(conn, CH_INTR);
+
+    if (!conn->hid_up && conn->ch[CH_CTRL].state == CH_OPEN && conn->ch[CH_INTR].state == CH_OPEN)
+        hid_start(conn);
+}
+
+static void handle_connect_req(conn_t *conn, u8 ident, const u8 *d, u16 len)
+{
+    u8 rsp[8];
+    u16 psm, scid, result = L2CAP_CONN_SUCCESS;
+    int idx = -1;
+    channel_t *ch = NULL;
+
+    if (len < 4)
+        return;
+    psm = rd16(d);
+    scid = rd16(d + 2);
+    for (int i = 0; i < NUM_CHANNELS; i++)
+        if (channel_psm[i] == psm)
+            idx = i;
+
+    if (idx < 0) {
+        result = L2CAP_CONN_BAD_PSM;
+    } else {
+        ch = &conn->ch[idx];
+        if (ch->state == CH_WAIT_CONNECT_RSP) {
+            /* Both sides opened it at once: keep the DS4's, drop ours when it's answered */
+            conn->abandoned_lcid = ch->lcid;
+        } else if (ch->state != CH_CLOSED) {
+            result = L2CAP_CONN_NO_RESOURCES;
+        }
+    }
+
+    if (result == L2CAP_CONN_SUCCESS) {
+        memset(ch, 0, sizeof(*ch));
+        ch->state = CH_CONFIG;
+        ch->lcid = new_lcid();
+        ch->rcid = scid;
+    }
+    wr16(rsp, result == L2CAP_CONN_SUCCESS ? ch->lcid : 0);
+    wr16(rsp + 2, scid);
+    wr16(rsp + 4, result);
+    wr16(rsp + 6, 0);
+    send_signal(conn, L2CAP_CONNECT_RSP, ident, rsp, sizeof(rsp));
+    if (result == L2CAP_CONN_SUCCESS)
+        send_config_req(conn, ch, true);
+}
+
+static void handle_connect_rsp(conn_t *conn, const u8 *d, u16 len)
+{
+    u16 dcid, scid, result;
+    channel_t *ch;
+
+    if (len < 8)
+        return;
+    dcid = rd16(d);
+    scid = rd16(d + 2);
+    result = rd16(d + 4);
+
+    if (conn->abandoned_lcid && scid == conn->abandoned_lcid) {
+        if (result == L2CAP_CONN_PENDING)
+            return;
+        conn->abandoned_lcid = 0;
+        if (result == L2CAP_CONN_SUCCESS) {
+            u8 p[4];
+            wr16(p, dcid);
+            wr16(p + 2, scid);
+            send_signal(conn, L2CAP_DISCONNECT_REQ, new_ident(), p, sizeof(p));
+        }
+        return;
+    }
+
+    ch = channel_by_lcid(conn, scid);
+    if (!ch || ch->state != CH_WAIT_CONNECT_RSP)
+        return;
+    if (result == L2CAP_CONN_PENDING)
+        return;
+    if (result != L2CAP_CONN_SUCCESS) {
+        LOG_DEBUG("BT DS4: channel refused (0x%x)\n", result);
+        close_channel(conn, ch - conn->ch);
+        return;
+    }
+    ch->rcid = dcid;
+    ch->state = CH_CONFIG;
+    send_config_req(conn, ch, true);
+}
+
+static void handle_config_req(conn_t *conn, u8 ident, const u8 *d, u16 len)
+{
+    u8 rsp[6];
+    channel_t *ch;
+    u16 flags;
+
+    if (len < 4)
+        return;
+    ch = channel_by_lcid(conn, rd16(d));
+    flags = rd16(d + 2);
+    if (!ch || (ch->state != CH_CONFIG && ch->state != CH_OPEN)) {
+        /* Command reject: invalid CID */
+        u8 rej[6];
+        wr16(rej, 0x0002);
+        wr16(rej + 2, rd16(d));
+        wr16(rej + 4, 0);
+        send_signal(conn, L2CAP_CMD_REJECT, ident, rej, sizeof(rej));
+        return;
+    }
+    /* Accept whatever the DS4 asks for: its MTU is larger than any report */
+    wr16(rsp, ch->rcid);
+    wr16(rsp + 2, 0);
+    wr16(rsp + 4, 0); /* success */
+    send_signal(conn, L2CAP_CONFIG_RSP, ident, rsp, sizeof(rsp));
+    if (!(flags & 1)) {
+        ch->remote_config_done = true;
+        check_channel_open(conn, ch - conn->ch);
+    }
+}
+
+static void handle_config_rsp(conn_t *conn, const u8 *d, u16 len)
+{
+    channel_t *ch;
+    u16 result;
+
+    if (len < 6)
+        return;
+    ch = channel_by_lcid(conn, rd16(d));
+    result = rd16(d + 4);
+    if (!ch || ch->state != CH_CONFIG)
+        return;
+    if (result != 0) {
+        /* Try once more without options, then give up on the channel */
+        if (!ch->config_retried) {
+            ch->config_retried = true;
+            send_config_req(conn, ch, false);
+        }
+        return;
+    }
+    ch->local_config_done = true;
+    check_channel_open(conn, ch - conn->ch);
+}
+
+static void handle_disconnect_req(conn_t *conn, u8 ident, const u8 *d, u16 len)
+{
+    channel_t *ch;
+
+    if (len < 4)
+        return;
+    /* The response echoes the request */
+    send_signal(conn, L2CAP_DISCONNECT_RSP, ident, d, 4);
+    ch = channel_by_lcid(conn, rd16(d));
+    if (ch)
+        close_channel(conn, ch - conn->ch);
+}
+
+static void handle_disconnect_rsp(conn_t *conn, const u8 *d, u16 len)
+{
+    channel_t *ch;
+
+    if (len < 4)
+        return;
+    ch = channel_by_lcid(conn, rd16(d + 2));
+    if (ch && ch->state == CH_WAIT_DISCONNECT_RSP)
+        close_channel(conn, ch - conn->ch);
+}
+
+static void handle_signal(conn_t *conn, const u8 *p, u16 len)
+{
+    while (len >= 4) {
+        u8 code = p[0], ident = p[1];
+        u16 clen = rd16(p + 2);
+        const u8 *d = p + 4;
+
+        if (clen > len - 4)
+            break;
+        switch (code) {
+        case L2CAP_CONNECT_REQ:
+            handle_connect_req(conn, ident, d, clen);
+            break;
+        case L2CAP_CONNECT_RSP:
+            handle_connect_rsp(conn, d, clen);
+            break;
+        case L2CAP_CONFIG_REQ:
+            handle_config_req(conn, ident, d, clen);
+            break;
+        case L2CAP_CONFIG_RSP:
+            handle_config_rsp(conn, d, clen);
+            break;
+        case L2CAP_DISCONNECT_REQ:
+            handle_disconnect_req(conn, ident, d, clen);
+            break;
+        case L2CAP_DISCONNECT_RSP:
+            handle_disconnect_rsp(conn, d, clen);
+            break;
+        case L2CAP_ECHO_REQ:
+            send_signal(conn, L2CAP_ECHO_RSP, ident, d, clen <= 16 ? clen : 0);
+            break;
+        case L2CAP_INFO_REQ: {
+            u8 rsp[4];
+            wr16(rsp, clen >= 2 ? rd16(d) : 0);
+            wr16(rsp + 2, 0x0001); /* not supported */
+            send_signal(conn, L2CAP_INFO_RSP, ident, rsp, sizeof(rsp));
+            break;
+        }
+        case L2CAP_CMD_REJECT:
+        case L2CAP_ECHO_RSP:
+        case L2CAP_INFO_RSP:
+            break;
+        default: {
+            u8 rej[2] = { 0, 0 }; /* command not understood */
+            send_signal(conn, L2CAP_CMD_REJECT, ident, rej, sizeof(rej));
+            break;
+        }
+        }
+        p += 4 + clen;
+        len -= 4 + clen;
+    }
+}
+
+/* ---- HID ---- */
+
+static u32 crc32_le(u32 crc, const u8 *buf, int len)
+{
+    crc = ~crc;
+    while (len--) {
+        crc ^= *buf++;
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));
+    }
+    return ~crc;
+}
+
+/* Output report 0x11 on the interrupt channel, as Linux hid-playstation sends it */
+static void try_send_output(conn_t *conn)
+{
+    u8 buf[1 + DS4_OUTPUT_LEN];
+    u8 *rep = buf + 1;
+    u32 crc;
+
+    if (!conn->hid_up || !conn->output_dirty || conn->acl_in_flight >= MAX_ACL_IN_FLIGHT)
+        return;
+    memset(buf, 0, sizeof(buf));
+    buf[0] = HIDP_DATA_OUTPUT;
+    rep[0] = DS4_REPORT_FULL;
+    rep[1] = 0xC0;          /* HID, CRC32 */
+    rep[3] = 0x01 | 0x02;   /* motor and light bar fields valid */
+    rep[6] = conn->rumble;  /* right (light) motor */
+    rep[7] = 0;             /* left (heavy) motor */
+    rep[8] = conn->led[0];
+    rep[9] = conn->led[1];
+    rep[10] = conn->led[2];
+    crc = crc32_le(0, buf, 1 + DS4_OUTPUT_LEN - 4);
+    rep[74] = crc;
+    rep[75] = crc >> 8;
+    rep[76] = crc >> 16;
+    rep[77] = crc >> 24;
+    if (send_l2cap(conn, conn->ch[CH_INTR].rcid, buf, sizeof(buf)) == 0)
+        conn->output_dirty = false;
+}
+
+static void hid_start(conn_t *conn)
+{
+    egc_input_device_t *dev = &conn->device;
+    u8 get_calibration[2] = { HIDP_GET_REPORT_FEATURE, DS4_FEATURE_CALIBRATION };
+
+    conn->hid_up = true;
+    log_bdaddr("connected", conn->bdaddr);
+    dbglog(DL_DS4_UP, conn - conns, 0, 0);
+
+    /* Reading the calibration switches the DS4 to full (0x11) reports; we
+     * don't need the data itself */
+    send_l2cap(conn, conn->ch[CH_CTRL].rcid, get_calibration, sizeof(get_calibration));
+
+    /* A dim white light bar until the game sets the player LEDs */
+    conn->led[0] = conn->led[1] = conn->led[2] = 8;
+    conn->rumble = 0;
+    conn->output_dirty = true;
+    try_send_output(conn);
+
+    memset(dev, 0, sizeof(*dev));
+    dev->desc = &ds4_description;
+    dev->connection = EGC_CONNECTION_BT;
+    dev->driver = &bt_ds4_driver;
+    dev->state.gamepad.touch_points[0].x = -1;
+    dev->state.gamepad.touch_points[1].x = -1;
+    conn->got_input = false;
+    conn->device_added = true;
+    input_device_handle_added(dev, NULL);
+}
+
+static void read_touch(const u8 *f, egc_point_t *point)
+{
+    if (f[0] & 0x80) { /* not touching */
+        point->x = -1;
+        point->y = 0;
+        return;
+    }
+    u32 x = f[1] | ((f[2] & 0x0f) << 8);
+    u32 y = (f[2] >> 4) | (f[3] << 4);
+    x = x * EGC_GAMEPAD_TOUCH_RES / DS4_TOUCHPAD_W;
+    y = y * EGC_GAMEPAD_TOUCH_RES / DS4_TOUCHPAD_H;
+    point->x = x > EGC_GAMEPAD_TOUCH_RES ? EGC_GAMEPAD_TOUCH_RES : x;
+    point->y = y > EGC_GAMEPAD_TOUCH_RES ? EGC_GAMEPAD_TOUCH_RES : y;
+}
+
+/* d points at the left stick X byte: the same layout as USB report 0x01 after its id */
+static void parse_input(conn_t *conn, const u8 *d, bool full)
+{
+    egc_input_state_t *state = &conn->device.state;
+    u32 b = 0;
+    u8 hat = d[4] & 0x0f;
+
+    if (hat == 0 || hat == 1 || hat == 7)
+        b |= BIT(EGC_GAMEPAD_BUTTON_DPAD_UP);
+    if (hat == 3 || hat == 4 || hat == 5)
+        b |= BIT(EGC_GAMEPAD_BUTTON_DPAD_DOWN);
+    if (hat == 5 || hat == 6 || hat == 7)
+        b |= BIT(EGC_GAMEPAD_BUTTON_DPAD_LEFT);
+    if (hat == 1 || hat == 2 || hat == 3)
+        b |= BIT(EGC_GAMEPAD_BUTTON_DPAD_RIGHT);
+    if (d[4] & 0x10)
+        b |= BIT(EGC_GAMEPAD_BUTTON_WEST); /* square */
+    if (d[4] & 0x20)
+        b |= BIT(EGC_GAMEPAD_BUTTON_SOUTH); /* cross */
+    if (d[4] & 0x40)
+        b |= BIT(EGC_GAMEPAD_BUTTON_EAST); /* circle */
+    if (d[4] & 0x80)
+        b |= BIT(EGC_GAMEPAD_BUTTON_NORTH); /* triangle */
+    if (d[5] & 0x01)
+        b |= BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER); /* L1 */
+    if (d[5] & 0x02)
+        b |= BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER); /* R1 */
+    if (d[5] & 0x04)
+        b |= BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1); /* L2, as the USB driver maps it */
+    if (d[5] & 0x08)
+        b |= BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1); /* R2 */
+    if (d[5] & 0x10)
+        b |= BIT(EGC_GAMEPAD_BUTTON_BACK); /* SHARE */
+    if (d[5] & 0x20)
+        b |= BIT(EGC_GAMEPAD_BUTTON_START); /* OPTIONS */
+    if (d[5] & 0x40)
+        b |= BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK); /* L3 */
+    if (d[5] & 0x80)
+        b |= BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK); /* R3 */
+    if (d[6] & 0x01)
+        b |= BIT(EGC_GAMEPAD_BUTTON_GUIDE); /* PS */
+    if (d[6] & 0x02)
+        b |= BIT(EGC_GAMEPAD_BUTTON_TOUCHPAD);
+
+    /* Share + Options: save the diagnostic log, and flash the light bar green */
+    u32 save_combo = BIT(EGC_GAMEPAD_BUTTON_BACK) | BIT(EGC_GAMEPAD_BUTTON_START);
+    if ((b & save_combo) == save_combo && (state->gamepad.buttons & save_combo) != save_combo) {
+        /* Green if saved, red if not */
+        bool saved = dbglog_save() > 0;
+        conn->led[0] = saved ? 0 : 32;
+        conn->led[1] = saved ? 32 : 0;
+        conn->led[2] = 0;
+        conn->output_dirty = true;
+        try_send_output(conn);
+    }
+
+    state->gamepad.buttons = b;
+    state->gamepad.axes[EGC_GAMEPAD_AXIS_LEFTX] = egc_u8_to_s16(d[0]);
+    state->gamepad.axes[EGC_GAMEPAD_AXIS_LEFTY] = egc_u8_to_s16(255 - d[1]);
+    state->gamepad.axes[EGC_GAMEPAD_AXIS_RIGHTX] = egc_u8_to_s16(d[2]);
+    state->gamepad.axes[EGC_GAMEPAD_AXIS_RIGHTY] = egc_u8_to_s16(255 - d[3]);
+
+    if (full) {
+#define ACCEL(off) ((s16)rd16(d + (off)) * EGC_ACCELEROMETER_RES_PER_G / DS4_ACC_RES_PER_G)
+        /* The DS4's axes are X to its right, Y up out of its face and Z
+         * towards the player. Give them as a Wiimote's held the same way: X
+         * to its left, Y forward (to the screen) and Z up out of its face. */
+        state->gamepad.accelerometer[0].x = -ACCEL(18);
+        state->gamepad.accelerometer[0].y = -ACCEL(22);
+        state->gamepad.accelerometer[0].z = ACCEL(20);
+#undef ACCEL
+        read_touch(d + 34, &state->gamepad.touch_points[0]);
+        read_touch(d + 38, &state->gamepad.touch_points[1]);
+    } else {
+        state->gamepad.touch_points[0].x = -1;
+        state->gamepad.touch_points[1].x = -1;
+    }
+}
+
+static void hid_interrupt_data(conn_t *conn, const u8 *d, u16 len)
+{
+    if (!conn->device_added || len < 2 || d[0] != HIDP_DATA_INPUT)
+        return;
+    if (d[1] == DS4_REPORT_FULL && len >= 4 + 42)
+        parse_input(conn, d + 4, true);
+    else if (d[1] == DS4_REPORT_BASIC && len >= 2 + 9)
+        parse_input(conn, d + 2, false);
+    else
+        return;
+    if (!conn->got_input) {
+        conn->got_input = true;
+        LOG_DEBUG("BT DS4: first input report 0x%02x\n", d[1]);
+    }
+}
+
+static void hid_control_data(conn_t *conn, const u8 *d, u16 len)
+{
+    /* Virtual cable unplug: the DS4 is going away */
+    if (len >= 1 && d[0] == HIDP_CONTROL_UNPLUG && !conn->disconnecting)
+        queue_disconnect(conn, HCI_ERR_REMOTE_USER_TERMINATED);
+}
+
+static void l2cap_frame(conn_t *conn, const u8 *f, u16 len)
+{
+    u16 plen, cid;
+    channel_t *ch;
+
+    if (len < 4)
+        return;
+    plen = rd16(f);
+    cid = rd16(f + 2);
+    if (plen > len - 4)
+        return;
+    if (cid == L2CAP_SIGNAL_CID) {
+        handle_signal(conn, f + 4, plen);
+        return;
+    }
+    ch = channel_by_lcid(conn, cid);
+    if (!ch || ch->state != CH_OPEN)
+        return;
+    if (ch == &conn->ch[CH_INTR])
+        hid_interrupt_data(conn, f + 4, plen);
+    else if (ch == &conn->ch[CH_CTRL])
+        hid_control_data(conn, f + 4, plen);
+    /* SDP: the DS4 doesn't need answers */
+}
+
+/* ---- EGC driver for the fake Wiimote layer ---- */
+
+static void add_color(conn_t *conn, int component, u8 value)
+{
+    conn->led[component] += value;
+    if (conn->led[component] > 32)
+        conn->led[component] = 32;
+}
+
+static int bt_ds4_set_leds(egc_input_device_t *device, u32 leds)
+{
+    conn_t *conn = conn_by_device(device);
+    if (!conn)
+        return -1;
+    /* Same colours as the USB driver: blue, red, green, pink */
+    conn->led[0] = conn->led[1] = conn->led[2] = 0;
+    if (leds & 0x1)
+        add_color(conn, 2, 32);
+    if (leds & 0x2)
+        add_color(conn, 0, 32);
+    if (leds & 0x4)
+        add_color(conn, 1, 32);
+    if (leds & 0x8) {
+        add_color(conn, 0, 32);
+        add_color(conn, 2, 32);
+    }
+    conn->output_dirty = true;
+    try_send_output(conn);
+    return 0;
+}
+
+static int bt_ds4_set_rumble(egc_input_device_t *device, bool rumble_on)
+{
+    conn_t *conn = conn_by_device(device);
+    if (!conn)
+        return -1;
+    conn->rumble = rumble_on ? 192 : 0;
+    conn->output_dirty = true;
+    try_send_output(conn);
+    return 0;
+}
+
+/* Called when the fake Wiimote is released (egc_input_device_suspend) */
+static int bt_ds4_suspend(egc_input_device_t *device)
+{
+    conn_t *conn = conn_by_device(device);
+    if (!conn)
+        return -1;
+    conn->led[0] = conn->led[1] = conn->led[2] = 0;
+    conn->rumble = 0;
+    conn->output_dirty = true;
+    try_send_output(conn);
+    return 0;
+}
+
+static const egc_device_driver_t bt_ds4_driver = {
+    .disconnect = bt_ds4_suspend,
+    .set_leds = bt_ds4_set_leds,
+    .set_rumble = bt_ds4_set_rumble,
+};
+
+bool bt_ds4_hold_reset(void)
+{
+    bool any = false;
+
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++) {
+        if (conns[i].state != CONN_CONNECTED)
+            continue;
+        any = true;
+        if (!conns[i].disconnecting)
+            queue_disconnect(&conns[i], HCI_ERR_REMOTE_USER_TERMINATED);
+    }
+    if (!any) {
+        reset_hold_ticks = 0;
+        return false;
+    }
+    if (!reset_hold_ticks) {
+        reset_hold_ticks = 1;
+        dbglog(DL_RESET_HOLD, 0, 0, 0);
+    }
+    return true;
+}
+
+bool bt_ds4_filter_stale_acl(u16 handle)
+{
+    if (!is_stale(handle)) {
+        u8 p[3];
+        stale_handles[next_stale] = handle + 1;
+        next_stale = (next_stale + 1) % MAX_STALE_HANDLES;
+        dbglog(DL_STALE, 0, handle, 0);
+        wr16(p, handle);
+        p[2] = HCI_ERR_REMOTE_USER_TERMINATED;
+        queue_hci_command(OP_DISCONNECT, p, sizeof(p));
+    }
+    return true;
+}
+
+void bt_ds4_disconnect_device(egc_input_device_t *device)
+{
+    conn_t *conn = conn_by_device(device);
+    if (conn && !conn->disconnecting)
+        queue_disconnect(conn, HCI_ERR_REMOTE_USER_TERMINATED);
+}
+
+int bt_ds4_resume(egc_input_device_t *device)
+{
+    device->suspended = false;
+    return 0;
+}
+
+/* ---- public API ---- */
+
+void bt_ds4_init(void)
+{
+    num_listed = 0;
+    memset(conns, 0, sizeof(conns));
+    cmd_head = cmd_count = 0;
+    cmd_in_flight = host_cmd_in_flight = 0;
+}
+
+int bt_ds4_load_list(const u8 *data, u32 size)
+{
+    u32 count;
+    const u8 *mac;
+
+    num_listed = 0;
+    if (size == 6) { /* ds4pair before the list: one MAC */
+        count = 1;
+        mac = data;
+    } else {
+        if (size < 4)
+            return -1;
+        count = ((u32)data[0] << 24) | ((u32)data[1] << 16) | ((u32)data[2] << 8) | data[3];
+        mac = data + 4;
+        if (count > BT_DS4_MAX_LISTED || 4 + 6 * count > size)
+            return -1;
+    }
+    for (u32 i = 0; i < count; i++, mac += 6) {
+        for (int j = 0; j < 6; j++)
+            listed[i][j] = mac[5 - j];
+        log_bdaddr("listed", listed[i]);
+    }
+    num_listed = count;
+    return num_listed;
+}
+
+int bt_ds4_num_listed(void)
+{
+    return num_listed;
+}
+
+void bt_ds4_reset(void)
+{
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+        if (conns[i].state != CONN_FREE)
+            conn_teardown(&conns[i]);
+    cmd_head = cmd_count = 0;
+    reset_hold_ticks = 0;
+    for (int i = 0; i < MAX_STALE_HANDLES; i++)
+        stale_handles[i] = 0;
+    if (cmd_in_flight) {
+        cmd_in_flight = 0;
+        bt_ds4_platform_release_held_commands();
+    }
+}
+
+bool bt_ds4_hci_command_busy(void)
+{
+    return cmd_in_flight != 0 || reset_hold_ticks != 0;
+}
+
+void bt_ds4_note_host_hci_command(u16 opcode)
+{
+    host_cmd_in_flight = opcode;
+    host_cmd_ticks = 0;
+}
+
+static int filter_num_completed_packets(u8 *ev, int len)
+{
+    u8 *p = ev + 2;
+    int n = p[0], kept = 0;
+
+    if (ev[1] < 1 + 4 * n)
+        return len;
+    for (int i = 0; i < n; i++) {
+        u8 *e = p + 1 + 4 * i;
+        conn_t *conn = conn_by_handle(rd16(e) & 0x0fff);
+        if (conn) {
+            u16 done = rd16(e + 2);
+            conn->acl_in_flight = done >= conn->acl_in_flight ? 0 : conn->acl_in_flight - done;
+            conn->acl_wait_ticks = 0;
+            try_send_output(conn);
+        } else {
+            if (kept != i)
+                memcpy(p + 1 + 4 * kept, e, 4); /* moves forwards: no overlap */
+            kept++;
+        }
+    }
+    if (kept == n)
+        return len;
+    if (kept == 0)
+        return 0;
+    p[0] = kept;
+    ev[1] = 1 + 4 * kept;
+    return 2 + ev[1];
+}
+
+/* Where an event says which device it is about */
+enum { NOT_DEVICE, BDADDR_AT_0, BDADDR_AT_1, BDADDR_AT_3, HANDLE_AT_0, HANDLE_AT_1 };
+static const u8 event_class[0x3E] = {
+    [EV_LINK_KEY_NOTIFICATION] = BDADDR_AT_0,
+    [EV_PAGE_SCAN_MODE_CHANGE] = BDADDR_AT_0,
+    [EV_PAGE_SCAN_REP_MODE_CHANGE] = BDADDR_AT_0,
+    [EV_IO_CAPABILITY_REQ] = BDADDR_AT_0,
+    [EV_IO_CAPABILITY_RSP] = BDADDR_AT_0,
+    [EV_USER_CONFIRM_REQ] = BDADDR_AT_0,
+    [EV_USER_PASSKEY_REQ] = BDADDR_AT_0,
+    [EV_REMOTE_OOB_DATA_REQ] = BDADDR_AT_0,
+    [EV_USER_PASSKEY_NOTIFICATION] = BDADDR_AT_0,
+    [EV_KEYPRESS_NOTIFICATION] = BDADDR_AT_0,
+    [EV_REMOTE_HOST_FEATURES] = BDADDR_AT_0,
+    /* status, bdaddr */
+    [EV_ROLE_CHANGE] = BDADDR_AT_1,
+    [EV_REMOTE_NAME_REQ_COMPL] = BDADDR_AT_1,
+    [EV_SIMPLE_PAIRING_COMPL] = BDADDR_AT_1,
+    /* status, handle, bdaddr */
+    [EV_SCO_CON_COMPL] = BDADDR_AT_3,
+    [EV_FLUSH_OCCUR] = HANDLE_AT_0,
+    [EV_MAX_SLOT_CHANGE] = HANDLE_AT_0,
+    [EV_QOS_VIOLATION] = HANDLE_AT_0,
+    [EV_LINK_SUPERVISION_TO_CHANGED] = HANDLE_AT_0,
+    [EV_ENHANCED_FLUSH_COMPL] = HANDLE_AT_0,
+    /* status, handle */
+    [EV_AUTH_COMPL] = HANDLE_AT_1,
+    [EV_ENCRYPTION_CHANGE] = HANDLE_AT_1,
+    [EV_CHANGE_CON_LINK_KEY_COMPL] = HANDLE_AT_1,
+    [EV_MASTER_LINK_KEY_COMPL] = HANDLE_AT_1,
+    [EV_READ_REMOTE_FEATURES_COMPL] = HANDLE_AT_1,
+    [EV_READ_REMOTE_VER_INFO_COMPL] = HANDLE_AT_1,
+    [EV_QOS_SETUP_COMPL] = HANDLE_AT_1,
+    [EV_MODE_CHANGE] = HANDLE_AT_1,
+    [EV_READ_CLOCK_OFFSET_COMPL] = HANDLE_AT_1,
+    [EV_CON_PKT_TYPE_CHANGED] = HANDLE_AT_1,
+    [EV_FLOW_SPECIFICATION_COMPL] = HANDLE_AT_1,
+    [EV_READ_REMOTE_EXT_FEATURES] = HANDLE_AT_1,
+    [EV_SCO_CON_CHANGED] = HANDLE_AT_1,
+    [EV_SNIFF_SUBRATING] = HANDLE_AT_1,
+    [EV_ENCRYPTION_KEY_REFRESH] = HANDLE_AT_1,
+};
+
+int bt_ds4_filter_hci_event(u8 *ev, int len)
+{
+    u8 code, plen;
+    const u8 *p;
+    conn_t *conn;
+    u16 h;
+
+    if (len < 2)
+        return len;
+    code = ev[0];
+    plen = ev[1];
+    p = ev + 2;
+    if (2 + plen > len)
+        return len;
+
+    switch (code) {
+    case EV_COMMAND_COMPL:
+        if (plen >= 3 && handle_command_done(rd16(p + 1)))
+            return 0;
+        return len;
+    case EV_COMMAND_STATUS:
+        if (plen >= 4 && handle_command_done(rd16(p + 2))) {
+            if (p[0] != 0)
+                LOG_DEBUG("BT DS4: HCI command 0x%04x failed: 0x%02x\n", rd16(p + 2), p[0]);
+            return 0;
+        }
+        return len;
+
+    case EV_CON_REQ: /* bdaddr, class of device, link type */
+        if (plen < 10 || !is_listed(p))
+            return len;
+        if (p[9] != HCI_LINK_ACL) {
+            queue_reject(p, HCI_ERR_LIMITED_RESOURCES);
+            return 0;
+        }
+        conn = conn_by_bdaddr(p);
+        if (conn) /* a connection we thought was still there */
+            conn_teardown(conn);
+        conn = conn_alloc(p);
+        if (!conn) {
+            log_bdaddr("no free connection slot", p);
+            queue_reject(p, HCI_ERR_LIMITED_RESOURCES);
+            return 0;
+        }
+        log_bdaddr("connection request", p);
+        conn->state = CONN_ACCEPTING;
+        {
+            u8 cp[7];
+            memcpy(cp, p, 6);
+            cp[6] = HCI_ROLE_MASTER;
+            queue_hci_command(OP_ACCEPT_CON, cp, sizeof(cp));
+        }
+        return 0;
+
+    case EV_CON_COMPL: /* status, handle, bdaddr, link type, encryption */
+        if (plen < 10 || !is_listed(p + 3))
+            return len;
+        conn = conn_by_bdaddr(p + 3);
+        if (p[0] != 0) {
+            log_bdaddr("connection failed", p + 3);
+            if (conn && conn->state == CONN_ACCEPTING)
+                conn_clear(conn);
+            return 0;
+        }
+        if (p[9] != HCI_LINK_ACL)
+            return 0;
+        if (conn && conn->state == CONN_CONNECTED)
+            conn_teardown(conn);
+        if (!conn || conn->state == CONN_FREE)
+            conn = conn_alloc(p + 3); /* accepted by the controller itself */
+        if (!conn) {
+            /* All slots taken (only possible if the controller accepted it by
+             * itself): let the software stack see it rather than lose track of
+             * a connection handle. It will drop it, not knowing the device. */
+            log_bdaddr("no free connection slot", p + 3);
+            return len;
+        }
+        conn->state = CONN_CONNECTED;
+        conn->handle = rd16(p + 1) & 0x0fff;
+        conn->ticks = 0;
+        log_bdaddr("baseband connected", conn->bdaddr);
+        {
+            u8 cp[4];
+            wr16(cp, conn->handle);
+            wr16(cp + 2, DS4_LINK_SUPERVISION_TIMEOUT);
+            queue_hci_command(OP_WRITE_LINK_SUPERVISION_TIMEOUT, cp, sizeof(cp));
+        }
+        return 0;
+
+    case EV_DISCON_COMPL: /* status, handle, reason */
+        if (plen < 4)
+            return len;
+        h = rd16(p + 1) & 0x0fff;
+        if (is_stale(h)) {
+            for (int i = 0; i < MAX_STALE_HANDLES; i++)
+                if (stale_handles[i] == h + 1)
+                    stale_handles[i] = 0;
+            return 0;
+        }
+        conn = conn_by_handle(h);
+        if (!conn)
+            return len;
+        if (p[0] == 0) {
+            conn_teardown(conn);
+            /* A software stack's reset waits for the last one */
+            if (reset_hold_ticks) {
+                bool left = false;
+                for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+                    left |= conns[i].state == CONN_CONNECTED;
+                if (!left) {
+                    reset_hold_ticks = 0;
+                    bt_ds4_platform_release_held_commands();
+                }
+            }
+        }
+        return 0;
+
+    case EV_NUM_COMPL_PKTS:
+        if (plen < 1)
+            return len;
+        return filter_num_completed_packets(ev, len);
+
+    case EV_LINK_KEY_REQ:
+        if (plen < 6 || !is_listed(p))
+            return len;
+        {
+            u8 cp[6 + 16];
+            memcpy(cp, p, 6);
+            memset(cp + 6, 0, 16); /* the key ds4pair gave it */
+            queue_hci_command(OP_LINK_KEY_REPLY, cp, sizeof(cp));
+        }
+        return 0;
+    case EV_PIN_CODE_REQ:
+        if (plen < 6 || !is_listed(p))
+            return len;
+        queue_hci_command(OP_PIN_CODE_NEG_REPLY, p, 6);
+        return 0;
+
+    default:
+        break;
+    }
+
+    /* The other events that can belong to a DS4: find its bdaddr or handle */
+    if (code < sizeof(event_class)) {
+        switch (event_class[code]) {
+        case BDADDR_AT_0:
+            return (plen >= 6 && is_listed(p)) ? 0 : len;
+        case BDADDR_AT_1:
+            return (plen >= 7 && is_listed(p + 1)) ? 0 : len;
+        case BDADDR_AT_3:
+            return (plen >= 9 && is_listed(p + 3)) ? 0 : len;
+        case HANDLE_AT_0:
+            h = rd16(p) & 0x0fff;
+            return (plen >= 2 && (conn_by_handle(h) || is_stale(h))) ? 0 : len;
+        case HANDLE_AT_1:
+            h = rd16(p + 1) & 0x0fff;
+            return (plen >= 3 && (conn_by_handle(h) || is_stale(h))) ? 0 : len;
+        }
+    }
+
+    return len;
+}
+
+bool bt_ds4_filter_acl_in(const u8 *acl, int len)
+{
+    conn_t *conn;
+    u16 hf, dlen;
+    const u8 *d;
+
+    if (len < 4)
+        return false;
+    hf = rd16(acl);
+    conn = conn_by_handle(hf & 0x0fff);
+    if (!conn)
+        return false;
+    dlen = rd16(acl + 2);
+    if (dlen > len - 4)
+        dlen = len - 4;
+    d = acl + 4;
+
+    if (((hf >> 12) & 3) == ACL_PB_CONTINUE) {
+        if (conn->rx_total && conn->rx_len + dlen <= conn->rx_total) {
+            memcpy(conn->rx + conn->rx_len, d, dlen);
+            conn->rx_len += dlen;
+            if (conn->rx_len == conn->rx_total) {
+                conn->rx_total = 0;
+                l2cap_frame(conn, conn->rx, conn->rx_len);
+            }
+        } else {
+            conn->rx_total = 0;
+        }
+        return true;
+    }
+
+    conn->rx_total = 0;
+    if (dlen < 4)
+        return true;
+    u16 total = rd16(d) + 4;
+    if (total <= dlen)
+        l2cap_frame(conn, d, total);
+    else if (total <= RX_BUFFER_SIZE) {
+        memcpy(conn->rx, d, dlen);
+        conn->rx_len = dlen;
+        conn->rx_total = total;
+    }
+    return true;
+}
+
+void bt_ds4_tick(void)
+{
+    if (cmd_in_flight && ++cmd_in_flight_ticks > HCI_COMMAND_TIMEOUT) {
+        LOG_DEBUG("BT DS4: HCI command 0x%04x timed out\n", cmd_in_flight);
+        cmd_in_flight = 0;
+        bt_ds4_platform_release_held_commands();
+    }
+    /* The DS4s didn't confirm their disconnection: let the reset through anyway */
+    if (reset_hold_ticks && ++reset_hold_ticks > RESET_HOLD_TIMEOUT) {
+        for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+            if (conns[i].state != CONN_FREE)
+                conn_teardown(&conns[i]);
+        reset_hold_ticks = 0;
+        bt_ds4_platform_release_held_commands();
+    }
+        if (host_cmd_in_flight && ++host_cmd_ticks > HOST_COMMAND_TIMEOUT)
+        host_cmd_in_flight = 0;
+    try_send_hci_command();
+
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++) {
+        conn_t *conn = &conns[i];
+        if (conn->state == CONN_FREE)
+            continue;
+        conn->ticks++;
+        if (conn->state == CONN_ACCEPTING) {
+            if (conn->ticks > ACCEPT_TIMEOUT)
+                conn_clear(conn);
+            continue;
+        }
+        if (!conn->hid_up && !conn->disconnecting && conn->ticks > SETUP_TIMEOUT) {
+            log_bdaddr("HID setup timed out", conn->bdaddr);
+            dbglog(DL_DS4_SETUP_TO, conn - conns, 0, 0);
+            queue_disconnect(conn, HCI_ERR_REMOTE_USER_TERMINATED);
+        }
+        /* Don't stall forever if a completion was lost */
+        if (conn->acl_in_flight && ++conn->acl_wait_ticks > ACL_COMPLETION_TIMEOUT)
+            conn->acl_in_flight = 0;
+        try_send_output(conn);
+    }
+}

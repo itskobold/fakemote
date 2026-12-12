@@ -1,9 +1,12 @@
 #include <assert.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "bt_ds4.h"
+#include "dbglog.h"
 #include "button_map.h"
 #include "conf.h"
 #include "egc.h"
@@ -118,6 +121,43 @@ static int ready_usb_bulk_in_msg_queue_id;
 static ipcmessage *pending_usb_bulk_in_msg_queue_data[16];
 static int pending_usb_bulk_in_msg_queue_id;
 
+/* Bluetooth DS4 support (bt_ds4.c) */
+
+/* ipcmessages we send to the BT dongle ourselves. OH1 handles them like the
+ * software stack's (we post them to its queue) and replies to us. */
+#define OWN_MSG_COUNT     4
+#define OWN_MSG_DATA_SIZE 96
+typedef struct {
+    ipcmessage msg; /* first */
+    ioctlv vector[7];
+    u8 bmRequestType;
+    u8 bRequest;
+    u16 wValue;
+    u16 wIndex;
+    u16 wLength;
+    u8 unknown;
+    u8 bEndpoint;
+    u16 blk_length;
+    bool used;
+    u8 data[OWN_MSG_DATA_SIZE] ATTRIBUTE_ALIGN(32);
+} ATTRIBUTE_ALIGN(32) own_msg_t;
+static own_msg_t own_msgs[OWN_MSG_COUNT];
+
+/* fd of the software stack's /dev/usb/oh1/57e/305, for our own messages */
+static int oh1_bt_fd = -1;
+
+/* Software stack HCI commands held back while one of ours is in flight */
+#define MAX_HELD_COMMANDS 4
+static ipcmessage *held_commands[MAX_HELD_COMMANDS];
+static int num_held_commands;
+
+/* When we consume an HCI event or ACL packet the software stack's read is still
+ * pending: these re-arm it */
+static int rearm_intr_cookie;
+static int rearm_bulk_in_cookie;
+static bool rearm_intr_needed;
+static bool rearm_bulk_in_needed;
+
 /* Function prototypes */
 
 static int ensure_initalized(void);
@@ -142,6 +182,114 @@ int inject_msg_to_usb_bulk_in_ready_queue(void *msg)
                                           ready_usb_bulk_in_msg_queue_id);
 }
 
+/* Bluetooth DS4: our own messages to the dongle */
+
+static bool is_own_msg(const void *msg)
+{
+    const u8 *p = msg, *start = (const u8 *)own_msgs;
+    return p >= start && p < start + sizeof(own_msgs) && ((p - start) % sizeof(own_msg_t)) == 0;
+}
+
+static own_msg_t *own_msg_alloc(u16 len)
+{
+    if (oh1_bt_fd < 0 || len > OWN_MSG_DATA_SIZE)
+        return NULL;
+    for (int i = 0; i < OWN_MSG_COUNT; i++) {
+        if (!own_msgs[i].used) {
+            memset(&own_msgs[i].msg, 0, sizeof(own_msgs[i].msg));
+            own_msgs[i].used = true;
+            own_msgs[i].msg.command = IOS_IOCTLV;
+            own_msgs[i].msg.fd = oh1_bt_fd;
+            own_msgs[i].msg.ioctlv.vector = own_msgs[i].vector;
+            return &own_msgs[i];
+        }
+    }
+    return NULL;
+}
+
+static int own_msg_post(own_msg_t *m, u16 len)
+{
+    os_sync_after_write(m->data, len);
+    os_sync_after_write(m, offsetof(own_msg_t, data));
+    if (os_message_queue_send(orig_msg_queueid, &m->msg, IOS_MESSAGE_NOBLOCK) != IOS_OK) {
+        m->used = false;
+        return -1;
+    }
+    return 0;
+}
+
+int bt_ds4_platform_send_hci_command(const void *data, u16 len)
+{
+    own_msg_t *m = own_msg_alloc(len);
+    if (!m)
+        return -1;
+    /* Same as the software stack's: USBV0 control message to the HCI endpoint */
+    m->bmRequestType = 0x20;
+    m->bRequest = EP_HCI_CTRL;
+    m->wValue = 0;
+    m->wIndex = 0;
+    m->wLength = htole16(len);
+    m->unknown = 0;
+    memcpy(m->data, data, len);
+    m->vector[0] = (ioctlv){ &m->bmRequestType, sizeof(m->bmRequestType) };
+    m->vector[1] = (ioctlv){ &m->bRequest, sizeof(m->bRequest) };
+    m->vector[2] = (ioctlv){ &m->wValue, sizeof(m->wValue) };
+    m->vector[3] = (ioctlv){ &m->wIndex, sizeof(m->wIndex) };
+    m->vector[4] = (ioctlv){ &m->wLength, sizeof(m->wLength) };
+    m->vector[5] = (ioctlv){ &m->unknown, sizeof(m->unknown) };
+    m->vector[6] = (ioctlv){ m->data, len };
+    m->msg.ioctlv.command = USBV0_IOCTLV_CTRLMSG;
+    m->msg.ioctlv.num_in = 6;
+    m->msg.ioctlv.num_io = 1;
+    return own_msg_post(m, len);
+}
+
+int bt_ds4_platform_send_acl(const void *data, u16 len)
+{
+    own_msg_t *m = own_msg_alloc(len);
+    if (!m)
+        return -1;
+    /* USBV0 bulk message to the ACL OUT endpoint */
+    m->bEndpoint = EP_ACL_DATA_OUT;
+    m->blk_length = len;
+    memcpy(m->data, data, len);
+    m->vector[0] = (ioctlv){ &m->bEndpoint, sizeof(m->bEndpoint) };
+    m->vector[1] = (ioctlv){ &m->blk_length, sizeof(m->blk_length) };
+    m->vector[2] = (ioctlv){ m->data, len };
+    m->msg.ioctlv.command = USBV0_IOCTLV_BLKMSG;
+    m->msg.ioctlv.num_in = 2;
+    m->msg.ioctlv.num_io = 1;
+    return own_msg_post(m, len);
+}
+
+/* Our HCI command completed: let the software stack's held commands through */
+void bt_ds4_platform_release_held_commands(void)
+{
+    while (num_held_commands > 0) {
+        if (os_message_queue_send(orig_msg_queueid, held_commands[0], IOS_MESSAGE_NOBLOCK) !=
+            IOS_OK)
+            break; /* retried on the next tick */
+        num_held_commands--;
+        for (int i = 0; i < num_held_commands; i++)
+            held_commands[i] = held_commands[i + 1];
+    }
+}
+
+static bool hold_command(ipcmessage *msg)
+{
+    if (num_held_commands == MAX_HELD_COMMANDS)
+        return false;
+    held_commands[num_held_commands++] = msg;
+    return true;
+}
+
+static void request_rearm(bool *needed, int *cookie)
+{
+    *needed = true;
+    /* If the queue is full, the periodic timer does it */
+    os_message_queue_send(orig_msg_queueid, cookie, IOS_MESSAGE_NOBLOCK);
+}
+
 /* Main IOCTLV handler */
 
 static int handle_oh1_dev_ioctlv(ipcmessage *recv_msg, ipcmessage **ret_msg, u32 cmd,
@@ -159,17 +307,32 @@ static int handle_oh1_dev_ioctlv(ipcmessage *recv_msg, ipcmessage **ret_msg, u32
     case USBV0_IOCTLV_CTRLMSG: {
         bRequest = *(u8 *)vector[1].data;
         if (bRequest == EP_HCI_CTRL) {
+            bool hold = false;
+            oh1_bt_fd = recv_msg->fd;
             wLength = le16toh(*(u16 *)vector[4].data);
             data = vector[6].data;
-            hci_state_handle_hci_cmd_from_host(data, wLength, fwd_to_usb);
-            /* If we don't have to hand it down, we can already ACK it */
-            if (!*fwd_to_usb)
+            hci_state_handle_hci_cmd_from_host(data, wLength, fwd_to_usb, &hold);
+            {
+                u8 *cmd = data;
+                u16 opcode = cmd[0] | cmd[1] << 8;
+                if (opcode != 0xFC4C && opcode != 0x0C35)
+                    dbglog(DL_HOST_CMD, hold | (*fwd_to_usb << 1), opcode, cmd[3] | cmd[4] << 8);
+            }
+            if (hold) {
+                /* Sent again by bt_ds4_platform_release_held_commands() */
+                if (!hold_command(recv_msg))
+                    *fwd_to_usb = true; /* can't hold it: better late than never */
+            } else if (!*fwd_to_usb) {
+                /* If we don't have to hand it down, we can already ACK it */
                 ret = os_message_queue_ack(recv_msg, wLength);
+            }
         }
         break;
     }
     case USBV0_IOCTLV_BLKMSG: {
         bEndpoint = *(u8 *)vector[0].data;
+        if (bEndpoint == EP_ACL_DATA_OUT || bEndpoint == EP_ACL_DATA_IN)
+            oh1_bt_fd = recv_msg->fd;
         if (bEndpoint == EP_ACL_DATA_OUT) {
             /* This is the ACL datapath from CPU to device (Wiimote) */
             wLength = *(u16 *)vector[1].data;
@@ -302,6 +465,28 @@ static int handle_bulk_intr_ready_message(void *ready_msg, int pending_queue_id,
     return ret;
 }
 
+/* We consumed what OH1 read for a pending software stack message: hand down
+ * another read for it. Returns true if *ret_msg must be handed down to OH1. */
+static bool rearm_read(bool *needed, ipcmessage *hand_down_msg, bool *hand_down_msg_pending,
+                       int ready_queue_id, int pending_queue_id, ipcmessage **ret_msg)
+{
+    ipcmessage *pend_msg;
+    bool fwd = true;
+    u16 wLength;
+
+    *needed = false;
+    if (*hand_down_msg_pending)
+        return false;
+    if (os_message_queue_receive(pending_queue_id, (void *)&pend_msg, IOS_MESSAGE_NOBLOCK) !=
+        IOS_OK)
+        return false;
+    wLength = *(u16 *)pend_msg->ioctlv.vector[1].data;
+    *ret_msg = NULL;
+    handle_bulk_intr_pending_message(pend_msg, wLength, ret_msg, ready_queue_id, pending_queue_id,
+                                     hand_down_msg, hand_down_msg_pending, &fwd);
+    return fwd && *ret_msg != NULL;
+}
+
 /* Hooked functions */
 
 static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 flags)
@@ -326,10 +511,38 @@ static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 fl
             *ret_msg = (ipcmessage *)0xcafef00d;
             break;
         } else if (recv_data == (uintptr_t)&periodic_timer_cookie) {
+            dbglog_tick();
             egc_handle_events();
             input_devices_tick();
+            bt_ds4_tick();
             fake_wiimote_mgr_tick_devices();
             fwd_to_usb = false;
+            /* Retry what couldn't be queued earlier */
+            if (num_held_commands > 0 && !bt_ds4_hci_command_busy())
+                bt_ds4_platform_release_held_commands();
+            if (rearm_intr_needed)
+                fwd_to_usb = rearm_read(&rearm_intr_needed, &usb_intr_hand_down_msg,
+                                        &usb_intr_hand_down_msg_pending,
+                                        ready_usb_intr_msg_queue_id,
+                                        pending_usb_intr_msg_queue_id, ret_msg);
+            else if (rearm_bulk_in_needed)
+                fwd_to_usb = rearm_read(&rearm_bulk_in_needed, &usb_bulk_in_hand_down_msg,
+                                        &usb_bulk_in_hand_down_msg_pending,
+                                        ready_usb_bulk_in_msg_queue_id,
+                                        pending_usb_bulk_in_msg_queue_id, ret_msg);
+        } else if (recv_data == (uintptr_t)&rearm_intr_cookie) {
+            fwd_to_usb = rearm_read(&rearm_intr_needed, &usb_intr_hand_down_msg,
+                                    &usb_intr_hand_down_msg_pending, ready_usb_intr_msg_queue_id,
+                                    pending_usb_intr_msg_queue_id, ret_msg);
+        } else if (recv_data == (uintptr_t)&rearm_bulk_in_cookie) {
+            fwd_to_usb = rearm_read(&rearm_bulk_in_needed, &usb_bulk_in_hand_down_msg,
+                                    &usb_bulk_in_hand_down_msg_pending,
+                                    ready_usb_bulk_in_msg_queue_id,
+                                    pending_usb_bulk_in_msg_queue_id, ret_msg);
+        } else if (is_own_msg((void *)recv_data)) {
+            /* One of ours (Bluetooth DS4): straight to the dongle */
+            *ret_msg = (ipcmessage *)recv_data;
+            fwd_to_usb = true;
         } else {
             recv_msg = (ipcmessage *)recv_data;
             *ret_msg = NULL;
@@ -375,6 +588,29 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
         if (retval > 0) {
             vector = ready_msg->ioctlv.vector;
             data = vector[2].data;
+            u8 *ev = data;
+            u8 code = ev[0];
+            u16 b, c;
+            /* Command Complete/Status: opcode and status; others: the first bytes */
+            if (code == 0x0E) {
+                b = ev[3] | ev[4] << 8;
+                c = ev[5];
+            } else if (code == 0x0F) {
+                b = ev[4] | ev[5] << 8;
+                c = ev[2];
+            } else {
+                b = ev[2] | ev[3] << 8;
+                c = ev[4] | ev[5] << 8;
+            }
+            /* Events of a Bluetooth DS4 are ours alone */
+            retval = bt_ds4_filter_hci_event(data, retval);
+            /* Not the periodic or firmware patch traffic */
+            if (code != 0x13 && b != 0xFC4C)
+                dbglog(retval == 0 ? DL_EVENT_DS4 : DL_EVENT, code, b, c);
+            if (retval == 0) {
+                request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+                return IOS_OK;
+            }
             hci_state_handle_hci_event_from_controller(data, retval);
         }
         ready_msg->result = retval;
@@ -391,12 +627,23 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
         if (retval > 0) {
             vector = ready_msg->ioctlv.vector;
             data = vector[2].data;
+            /* So is a Bluetooth DS4's data */
+            u16 acl_handle = (((u8 *)data)[0] | ((u8 *)data)[1] << 8) & 0x0fff;
+            if (bt_ds4_filter_acl_in(data, retval) ||
+                (!hci_state_knows_phys_handle(acl_handle) && bt_ds4_filter_stale_acl(acl_handle))) {
+                request_rearm(&rearm_bulk_in_needed, &rearm_bulk_in_cookie);
+                return IOS_OK;
+            }
             hci_state_handle_acl_data_in_response_from_controller(data, retval);
         }
         ready_msg->result = retval;
         ret = handle_bulk_intr_ready_message(ready_msg, pending_usb_bulk_in_msg_queue_id,
                                              ready_usb_bulk_in_msg_queue_id);
         return ret;
+    } else if (is_own_msg(ready_msg)) {
+        /* One of our messages to the dongle is done: it isn't the PPC's to ACK */
+        ((own_msg_t *)ready_msg)->used = false;
+        return IOS_OK;
     }
 
     return os_message_queue_ack(ready_msg, retval);
@@ -565,6 +812,21 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
     return 0;
 }
 
+static void read_bt_ds4_list(void)
+{
+    static u8 buf[4 + 6 * BT_DS4_MAX_LISTED + 32] ATTRIBUTE_ALIGN(32);
+    int fd, ret;
+
+    bt_ds4_init();
+    fd = os_open(BT_DS4_LIST_PATH, IOS_OPEN_READ);
+    if (fd < 0)
+        return;
+    ret = os_read(fd, buf, sizeof(buf));
+    os_close(fd);
+    if (ret > 0)
+        bt_ds4_load_list(buf, ret);
+}
+
 int main(void)
 {
     static u8 conf_buffer[CONF_SIZE];
@@ -587,6 +849,11 @@ int main(void)
     if (ret != sizeof(sensor_bar_position_top))
         return IOS_EINVAL;
     bm_set_sensor_bar_position_top(sensor_bar_position_top);
+
+    /* Bluetooth DS4s paired with ds4pair */
+    read_bt_ds4_list();
+
+    dbglog_create_file();
 
     /* Patch SYSCONF's BT.DINF */
     ret = patch_conf_bt_dinf(conf_buffer);

@@ -1,3 +1,8 @@
+#include "dbglog.h"
+
+/* 5 s of 5 ms ticks: the default Connection Accept Timeout */
+#define CONREQ_TIMEOUT (5 * 200)
+
 #include "button_map.h"
 #include "fake_wiimote.h"
 #include "hci.h"
@@ -277,6 +282,7 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
 
     /* Connection accepted to our fake wiimote */
     LOG_DEBUG("Connection accepted to a Fake Wiimote!\n");
+    dbglog(DL_FAKE_ACCEPT, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
 
     /* The Accept_Connection_Request command will cause the Command Status
        event to be sent from the Host Controller when the Host Controller
@@ -315,6 +321,7 @@ int fake_wiimote_disconnect(fake_wiimote_t *wiimote)
     int ret = 0;
 
     wiimote->active = false;
+    dbglog(DL_FAKE_DISC, wiimote->bdaddr.b[5] - 0xD0, wiimote->baseband_state, 0);
 
     /* Unassign the currently assigned input device (if any) */
     if (wiimote->input_device)
@@ -690,8 +697,21 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
             ret = inject_hci_event_con_req(&wiimote->bdaddr, WIIMOTE_HCI_CLASS_0,
                                            WIIMOTE_HCI_CLASS_1, WIIMOTE_HCI_CLASS_2, HCI_LINK_ACL);
             /* After a connection request is visible to the controller switch to inactive */
-            if (ret == IOS_OK)
+            if (ret == IOS_OK) {
                 wiimote->baseband_state = BASEBAND_STATE_INACTIVE;
+                wiimote->conreq_ticks = 0;
+                dbglog(DL_FAKE_CONREQ, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
+            }
+        }
+    } else if (wiimote->baseband_state == BASEBAND_STATE_INACTIVE) {
+        /* Nothing will happen if the stack never answers the connection request
+         * (one that wasn't ready for it, say), and the input device would stay
+         * stuck with this fake Wiimote. Time out as a real controller would
+         * ("Connection Accept Timeout Exceeded"), and the manager tries again. */
+        if (++wiimote->conreq_ticks > CONREQ_TIMEOUT) {
+            dbglog(DL_FAKE_TIMEOUT, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
+            inject_hci_event_con_compl(&wiimote->bdaddr, 0, 0x10);
+            fake_wiimote_disconnect(wiimote);
         }
     } else if (wiimote->baseband_state == BASEBAND_STATE_COMPLETE) {
         /* "If the connection originated from the device (Wiimote) it will create
@@ -717,6 +737,7 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
             } else if (hid_cntl_chn_complete &&
                        l2cap_channel_is_complete(&wiimote->psm_hid_intr_chn)) {
                 wiimote->acl_state = ACL_STATE_INACTIVE;
+                dbglog(DL_FAKE_UP, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
                 /* Call resume() input device callback */
                 input_device_resume(wiimote->input_device);
                 return;
@@ -916,6 +937,7 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
     case OUTPUT_REPORT_ID_LED: {
         struct wiimote_output_report_led_t *led = (void *)&data[1];
         wiimote->status.leds = led->leds;
+        dbglog(DL_FAKE_LEDS, wiimote->bdaddr.b[5] - 0xD0, led->leds, 0);
         /* Call set_leds() input device callback */
         input_device_set_leds(wiimote->input_device, led->leds);
         if (led->ack)

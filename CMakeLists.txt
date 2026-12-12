@@ -23,7 +23,7 @@ set(CMAKE_C_STANDARD 11)
 
 add_compile_options(
     ${ARCH}
-    -O2
+    -Os
     -g3
     -ffreestanding
     -fomit-frame-pointer
@@ -32,9 +32,13 @@ add_compile_options(
     -fno-builtin
 )
 
+# The module has a fixed amount of room (see link.ld), so everything is built
+# for size (-Os above)
+
 add_executable(fakemote
     source/start.s
     source/main.c
+    source/dbglog.c
     source/hci_state.c
     source/injmessage.c
     source/input_device.c
@@ -44,6 +48,7 @@ add_executable(fakemote
     source/libc.c
     source/wiimote_crypto.c
     source/conf.c
+    source/bt_ds4.c
 )
 
 target_include_directories(fakemote PRIVATE

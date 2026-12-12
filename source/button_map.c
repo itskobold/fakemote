@@ -106,6 +106,10 @@ void bm_map_ir_direct(
     map_ir_dot(ir_dots, &dot);
 }
 
+/* For the analog axis IR modes: axes are -32768..32767 */
+#define IR_ANALOG_DEAD_ZONE 4096
+#define IR_RELATIVE_DIVISOR 4096
+
 void bm_map_ir_analog_axis(
     /* Inputs */
     enum bm_ir_emulation_mode_e mode, struct bm_ir_emulation_state_t *state, int num_analog_axis,
@@ -117,13 +121,24 @@ void bm_map_ir_analog_axis(
 
     for (int i = 0; i < num_analog_axis; i++) {
         if (ir_analog_axis_map[i]) {
-            s16 val = analog_axis[i];
+            int val = analog_axis[i];
+            bool x = ir_analog_axis_map[i] == BM_IR_AXIS_X;
+
+            /* Ignore a resting stick that doesn't quite centre */
+            if (val > -IR_ANALOG_DEAD_ZONE && val < IR_ANALOG_DEAD_ZONE)
+                val = 0;
 
             if (mode == BM_IR_EMULATION_MODE_RELATIVE_ANALOG_AXIS) {
-                state->position[ir_analog_axis_map[i] - 1] += val / 16;
+                /* Pushed fully, about half a second to cross the screen */
+                /* (position is unsigned: don't let it wrap below 0) */
+                int pos = state->position[ir_analog_axis_map[i] - 1] + val / IR_RELATIVE_DIVISOR;
+                state->position[ir_analog_axis_map[i] - 1] = pos < 0 ? 0 : pos;
             } else if (mode == BM_IR_EMULATION_MODE_ABSOLUTE_ANALOG_AXIS) {
-                u16 center = (ir_analog_axis_map[i] == BM_IR_AXIS_X) ? IR_CENTER_X : IR_CENTER_Y;
-                state->position[ir_analog_axis_map[i] - 1] = center + val;
+                /* The stick's range covers the screen */
+                int half = x ? (IR_DOT_CENTER_MAX_X - IR_DOT_CENTER_MIN_X) / 2
+                             : (IR_DOT_CENTER_MAX_Y - IR_DOT_CENTER_MIN_Y) / 2;
+                u16 center = x ? IR_CENTER_X : IR_CENTER_Y;
+                state->position[ir_analog_axis_map[i] - 1] = center + val * half / 32768;
             }
         }
     }

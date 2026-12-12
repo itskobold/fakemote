@@ -1,0 +1,78 @@
+#ifndef BT_DS4_H
+#define BT_DS4_H
+
+/*
+ * DualShock 4 controllers connected over Bluetooth.
+ *
+ * A DS4 paired with ds4pair (which sets its host address to the Wii's, gives it
+ * an all-zero link key and lists it in /shared2/sys/ds4wiibt.dat) connects to
+ * the Wii's own Bluetooth dongle when its PS button is pressed. fakemote hides
+ * that connection from the software Bluetooth stack (the game, the System Menu
+ * or homebrew): it accepts the connection, opens the HID channels and reads the
+ * controller itself, and hands it to the fake Wiimote layer as an EGC input
+ * device, exactly like a DS4 connected over USB.
+ *
+ * Everything here runs in the OH1 thread (the hooks in main.c and its periodic
+ * timer), so no locking is needed.
+ */
+
+#include "egc.h"
+#include "types.h"
+
+/* How many listed controllers are read from ds4wiibt.dat */
+#define BT_DS4_MAX_LISTED 16
+/* How many can be connected at once: as many as there are input device slots
+ * (input_device.c). A connection beyond that is left to the software stack,
+ * which doesn't know the device and drops it. */
+#define BT_DS4_MAX_CONNECTIONS 2
+
+#define BT_DS4_LIST_PATH "/shared2/sys/ds4wiibt.dat"
+
+/* Reset all state, forget the list */
+void bt_ds4_init(void);
+/* Parse ds4wiibt.dat: [u32 BE count][6-byte MAC, MSB first]..., or a bare 6-byte MAC.
+ * Returns the number of listed controllers, or < 0 if the data is not valid. */
+int bt_ds4_load_list(const u8 *data, u32 size);
+int bt_ds4_num_listed(void);
+
+/* The software stack reset the controller (HCI_Reset): every connection is gone */
+void bt_ds4_reset(void);
+
+/* An HCI event from the controller, before the software stack sees it.
+ * Returns the new length of the event: 0 if it must not be delivered at all
+ * (it belonged to a DS4), otherwise len, or less if entries were removed. */
+int bt_ds4_filter_hci_event(u8 *event, int len);
+
+/* An ACL data packet from the controller. Returns true if it belonged to a DS4
+ * and must not be delivered to the software stack. */
+bool bt_ds4_filter_acl_in(const u8 *acl, int len);
+
+/* True while one of our own HCI commands is in flight: the software stack's next
+ * command must be held back until bt_ds4_platform_release_held_commands() */
+bool bt_ds4_hci_command_busy(void);
+/* The software stack sent an HCI command to the controller */
+void bt_ds4_note_host_hci_command(u16 opcode);
+
+/* Periodic tick, 200 Hz */
+void bt_ds4_tick(void);
+
+/* For input_device.c: resume a suspended Bluetooth DS4 */
+/* The software stack wants to reset the controller (as libogc does before a
+ * game is launched). A reset doesn't tell the DS4s, which would stay connected
+ * across the IOS reload with nobody knowing them: disconnect them first, so
+ * they turn off as Wiimotes do. True while the reset must be held. */
+bool bt_ds4_hold_reset(void);
+/* ACL data on a connection nobody in this IOS knows (one that survived an IOS
+ * reload): disconnect it. True: swallow the data. */
+bool bt_ds4_filter_stale_acl(u16 handle);
+/* The software stack disconnected the fake Wiimote this DS4 drives: disconnect
+ * the DS4 too, so it turns off as a Wiimote would */
+void bt_ds4_disconnect_device(egc_input_device_t *device);
+int bt_ds4_resume(egc_input_device_t *device);
+
+/* Provided by main.c (or the host test) */
+int bt_ds4_platform_send_hci_command(const void *data, u16 len);
+int bt_ds4_platform_send_acl(const void *data, u16 len);
+void bt_ds4_platform_release_held_commands(void);
+
+#endif

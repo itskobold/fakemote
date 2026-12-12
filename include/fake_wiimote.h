@@ -41,6 +41,8 @@ typedef struct fake_wiimote_t {
     /* Bluetooth connection state */
     u16 hci_con_handle;
     baseband_state_e baseband_state;
+    /* Ticks since the connection request, while the stack hasn't answered */
+    u16 conreq_ticks;
     acl_state_e acl_state;
     l2cap_channel_info_t psm_sdp_chn;
     l2cap_channel_info_t psm_hid_cntl_chn;

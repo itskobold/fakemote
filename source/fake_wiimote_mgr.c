@@ -1,3 +1,4 @@
+#include "dbglog.h"
 #include <string.h>
 
 #include "fake_wiimote_mgr.h"
@@ -52,6 +53,7 @@ static inline void fake_wiimote_mgr_check_assign_input_devices(void)
         input_device = input_device_get_unassigned();
         if (input_device) {
             input_device_assign_wiimote(input_device, &fake_wiimotes[i]);
+            dbglog(DL_FAKE_ASSIGN, i, 0, 0);
             fake_wiimote_init_state(&fake_wiimotes[i], input_device);
             fake_wiimotes[i].active = true;
         }
@@ -125,6 +127,7 @@ static bool fake_wiimote_mgr_handle_hci_cmd_reject_con(const bdaddr_t *bdaddr, u
         /* TODO: Send inject_hci_event_command_status(HCI_CMD_REJECT_CON) ? */
         /* Connection rejected to our fake wiimote. Disconnect */
         LOG_DEBUG("Connection to fake Wiimote %d rejected!\n", i);
+        dbglog(DL_FAKE_REJECT, i, 0, 0);
         fake_wiimote_disconnect(&fake_wiimotes[i]);
         return true;
     }
@@ -148,6 +151,10 @@ static bool fake_wiimote_mgr_handle_hci_cmd_disconnect(u16 hci_con_handle, u8 re
 
     /* Host wants disconnection to our fake wiimote. Disconnect */
     LOG_DEBUG("Host requested disconnection of fake Wiimote\n");
+    /* A real Wiimote turns off when the host disconnects it: so does a
+     * Bluetooth controller (before a game is launched, say) */
+    if (wiimote->input_device)
+        input_device_host_disconnected(wiimote->input_device);
     fake_wiimote_disconnect(wiimote);
 
     return true;

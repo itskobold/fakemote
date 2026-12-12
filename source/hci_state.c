@@ -1,9 +1,11 @@
 #include <stdbool.h>
 #include <string.h>
 
+#include "bt_ds4.h"
 #include "fake_wiimote_mgr.h"
 #include "hci.h"
 #include "hci_state.h"
+#include "dbglog.h"
 #include "syscalls.h"
 #include "utils.h"
 
@@ -33,6 +35,9 @@ void hci_state_reset()
     hci_read_stored_link_key_read_all = 0;
 
     last_hci_virt_con_handle = 0;
+
+    /* The Bluetooth DS4 connections are gone too */
+    bt_ds4_reset();
 }
 
 u16 hci_con_handle_virt_alloc(void)
@@ -79,6 +84,14 @@ static bool hci_virt_con_handle_unmap_virt(u16 virt)
     return false;
 }
 
+static bool hci_virt_con_handle_get_virt(u16 phys, u16 *virt);
+
+bool hci_state_knows_phys_handle(u16 phys)
+{
+    u16 virt;
+    return hci_virt_con_handle_get_virt(phys, &virt);
+}
+
 static bool hci_virt_con_handle_get_virt(u16 phys, u16 *virt)
 {
     for (int i = 0; i < ARRAY_SIZE(hci_virt_con_handle_map_table); i++) {
@@ -105,7 +118,7 @@ static bool hci_virt_con_handle_get_phys(u16 virt, u16 *phys)
 
 /* HCI handlers */
 
-void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb)
+void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb, bool *hold)
 {
     hci_cmd_hdr_t *hdr = data;
     void *payload = (void *)((u8 *)hdr + sizeof(hci_cmd_hdr_t));
@@ -118,10 +131,28 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
     /* If the request targets a "fake wiimote", we don't have to hand it down to OH1.
      * Otherwise, we just have to patch the HCI connection handle from virtual to physical.
      */
+    /* While a command of ours (for a Bluetooth DS4) is in flight, the software
+     * stack's commands wait. Hold them before anything else looks at them: they
+     * are processed again from the start when released. */
+    if (bt_ds4_hci_command_busy()) {
+        *fwd_to_usb = false;
+        *hold = true;
+        return;
+    }
+    /* Disconnect the Bluetooth DS4s before a reset goes through */
+    if (opcode == HCI_CMD_RESET && bt_ds4_hold_reset()) {
+        *fwd_to_usb = false;
+        *hold = true;
+        return;
+    }
+
     if (fake_wiimote_mgr_handle_hci_cmd_from_host(hdr)) {
         *fwd_to_usb = false;
         return;
     }
+
+    /* This one goes to the controller: ours wait until it completes */
+    bt_ds4_note_host_hci_command(opcode);
 
 #define TRANSLATE_CON_HANDLE(event, type)                                                          \
     case event: {                                                                                  \
@@ -143,6 +174,7 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
     case HCI_CMD_WRITE_SCAN_ENABLE: {
         hci_write_scan_enable_cp *cp = payload;
         hci_page_scan_enable = cp->scan_enable;
+        dbglog(DL_PAGE_SCAN, cp->scan_enable, 0, 0);
         break;
     }
     case HCI_CMD_WRITE_UNIT_CLASS: {
