@@ -1,3 +1,5 @@
 [submodule "embedded-game-controller"]
 	path = embedded-game-controller
 	url = https://github.com/embedded-game-controller/embedded-game-controller.git
+	# patches/ are applied to it by the build
+	ignore = dirty

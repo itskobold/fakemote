@@ -1,0 +1,449 @@
+diff --git a/embedded-game-controller/backends/ogc.c b/embedded-game-controller/backends/ogc.c
+index 3e0f16b..9644beb 100644
+--- a/embedded-game-controller/backends/ogc.c
++++ b/embedded-game-controller/backends/ogc.c
+@@ -30,7 +30,8 @@
+ 
+ /* Constants */
+ #define USB_MAX_DEVICES      32
+-#define MAX_ACTIVE_TRANSFERS 2
++/* For each device, its input read and an output (LEDs, rumble) */
++#define MAX_ACTIVE_TRANSFERS (2 * MAX_ACTIVE_DEVICES)
+ 
+ /* USBv5 HID message structure */
+ struct usb_hid_v5_transfer {
+@@ -85,11 +86,21 @@ typedef struct egc_usb_device_entry_t {
+     u32 token;
+ } egc_usb_device_entry_t;
+ 
++#define TRANSFER_BUFFER_SIZE 128
++
+ typedef struct {
+-    u8 buffer[128] ATTRIBUTE_ALIGN(32);
++    u8 buffer[TRANSFER_BUFFER_SIZE] ATTRIBUTE_ALIGN(32);
++    /* The request and its vectors, read by USB_HID after the ioctl is sent:
++     * they must live until the reply */
++    struct usb_hid_v5_transfer request ATTRIBUTE_ALIGN(32);
++    ioctlv vectors[2];
+     areply reply;
+     struct egc_usb_transfer_t t;
+     egc_transfer_cb callback;
++    /* Non-zero while in use. Transfers are issued from the client's thread
++     * (LEDs, rumble, init) and the worker's (input reads, from the
++     * callbacks): claimed with an atomic swap. */
++    volatile u32 claimed;
+ } ogc_transfer_t;
+ 
+ static egc_device_description_t s_device_descriptions[MAX_ACTIVE_DEVICES];
+@@ -176,13 +187,20 @@ static inline ogc_device_t *get_free_device_slot(void)
+ static ogc_transfer_t *get_free_transfer(void)
+ {
+     for (int i = 0; i < ARRAY_SIZE(s_transfers); i++) {
+-        if (!s_transfers[i].t.device)
++        if (atomic_swap(&s_transfers[i].claimed, 1) == 0)
+             return &s_transfers[i];
+     }
+ 
+     return NULL;
+ }
+ 
++static void release_transfer(ogc_transfer_t *t)
++{
++    t->t.status = EGC_USB_TRANSFER_STATUS_UNSET;
++    t->t.device = NULL;
++    t->claimed = 0;
++}
++
+ static inline bool is_usb_device_connected(u32 dev_id)
+ {
+     return get_usb_device_for_dev_id(dev_id) != NULL;
+@@ -221,39 +239,35 @@ static inline void build_ctrl_transfer(struct usb_hid_v5_transfer *transfer, ogc
+ static inline int usb_hid_v5_ctrl_transfer_async(ogc_transfer_t *t, u8 bmRequest, u16 wValue,
+                                                  u16 wIndex, int queue_id)
+ {
+-    struct usb_hid_v5_transfer transfer ATTRIBUTE_ALIGN(32);
+     ogc_device_t *device = ogc_device_from_input_device(t->t.device);
+-    ioctlv vectors[2];
+     int out = !(t->t.endpoint & EGC_USB_ENDPOINT_IN);
+ 
+-    build_ctrl_transfer(&transfer, t, bmRequest, wValue, wIndex);
++    build_ctrl_transfer(&t->request, t, bmRequest, wValue, wIndex);
+ 
+-    vectors[0].data = &transfer;
+-    vectors[0].len = sizeof(transfer);
+-    vectors[1].data = t->t.data;
+-    vectors[1].len = t->t.length;
++    t->vectors[0].data = &t->request;
++    t->vectors[0].len = sizeof(t->request);
++    t->vectors[1].data = t->t.data;
++    t->vectors[1].len = t->t.length;
+ 
+-    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_CTRLMSG, 1 + out, 1 - out, vectors,
++    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_CTRLMSG, 1 + out, 1 - out, t->vectors,
+                            queue_id, &t->reply);
+ }
+ 
+ static inline int usb_hid_v5_intr_transfer_async(ogc_transfer_t *t, int queue_id)
+ {
+-    struct usb_hid_v5_transfer transfer ATTRIBUTE_ALIGN(32);
+     ogc_device_t *device = ogc_device_from_input_device(t->t.device);
+-    ioctlv vectors[2];
+ 
+     int out = !(t->t.endpoint & EGC_USB_ENDPOINT_IN);
+-    memset(&transfer, 0, sizeof(transfer));
+-    transfer.dev_id = device->usb.dev_id;
+-    transfer.intr.out = out;
++    memset(&t->request, 0, sizeof(t->request));
++    t->request.dev_id = device->usb.dev_id;
++    t->request.intr.out = out;
+ 
+-    vectors[0].data = &transfer;
+-    vectors[0].len = sizeof(transfer);
+-    vectors[1].data = t->t.data;
+-    vectors[1].len = t->t.length;
++    t->vectors[0].data = &t->request;
++    t->vectors[0].len = sizeof(t->request);
++    t->vectors[1].data = t->t.data;
++    t->vectors[1].len = t->t.length;
+ 
+-    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_INTRMSG, 1 + out, 1 - out, vectors,
++    return os_ioctlv_async(device->usb.host_fd, USBV5_IOCTL_INTRMSG, 1 + out, 1 - out, t->vectors,
+                            queue_id, &t->reply);
+ }
+ 
+@@ -311,8 +325,8 @@ static const egc_usb_transfer_t *ogc_ctrl_transfer_async(egc_input_device_t *dev
+     t->callback = callback;
+     int rc = usb_hid_v5_ctrl_transfer_async(t, request, value, index, queue_id);
+     if (rc < 0) {
+-        t->t.device = NULL; /* Mark as unused */
+-        t = NULL;
++        release_transfer(t);
++        return NULL;
+     }
+     return &t->t;
+ }
+@@ -339,7 +353,7 @@ static const egc_usb_transfer_t *ogc_intr_transfer_async(egc_input_device_t *dev
+     t->callback = callback;
+     int rc = usb_hid_v5_intr_transfer_async(t, queue_id);
+     if (rc < 0) {
+-        t->t.device = NULL; /* Mark as unused */
++        release_transfer(t);
+         return NULL;
+     }
+     return &t->t;
+@@ -487,6 +501,11 @@ static void handle_device_change_reply(int host_fd, areply *reply)
+         device->usb.dev_id = dev_id;
+         device->timer_id = -1;
+         device->timer_callback = NULL;
++        /* Nothing left from a device this slot had before */
++        device->pub.desc = NULL;
++        device->pub.suspended = false;
++        memset(&device->pub.state, 0, sizeof(device->pub.state));
++        memset(device->pub.private_data, 0, sizeof(device->pub.private_data));
+         device->pub.connection = EGC_CONNECTION_USB;
+ 
+         queue_event(EGC_EVENT_DEVICE_ADDED, device);
+@@ -546,19 +565,26 @@ static int usb_hid_worker(void *arg)
+                 ogc_transfer_t *transfer = &s_transfers[i];
+                 if ((areply *)message == &transfer->reply) {
+                     ogc_device_t *device = ogc_device_from_input_device(transfer->t.device);
+-                    if (device->usb.dev_id != 0 && transfer->callback) {
+-                        if (transfer->reply.result >= 0) {
+-                            transfer->t.length = transfer->reply.result;
+-                            transfer->t.status = EGC_USB_TRANSFER_STATUS_COMPLETED;
+-                        } else {
+-                            transfer->t.length = 0;
+-                            transfer->t.status = EGC_USB_TRANSFER_STATUS_ERROR;
+-                        }
+-                        transfer->callback(&transfer->t);
++                    egc_transfer_cb callback = transfer->callback;
++                    /* The callback gets a copy: the transfer is freed first, so
++                     * that it can issue the next one (its input read) even when
++                     * every other transfer is in use */
++                    u8 data[TRANSFER_BUFFER_SIZE];
++                    egc_usb_transfer_t t = transfer->t;
++
++                    if (transfer->reply.result >= 0) {
++                        t.length = MIN2(transfer->reply.result, TRANSFER_BUFFER_SIZE);
++                        t.status = EGC_USB_TRANSFER_STATUS_COMPLETED;
++                    } else {
++                        t.length = 0;
++                        t.status = EGC_USB_TRANSFER_STATUS_ERROR;
+                     }
+-                    /* Mark the transfer as unused */
+-                    transfer->t.status = EGC_USB_TRANSFER_STATUS_UNSET;
+-                    transfer->t.device = NULL;
++                    memcpy(data, transfer->buffer, t.length);
++                    t.data = data;
++                    release_transfer(transfer);
++
++                    if (device->usb.dev_id != 0 && callback)
++                        callback(&t);
+                     break;
+                 }
+             }
+@@ -605,6 +631,13 @@ static int ogc_init(egc_event_cb event_handler)
+ 
+ static egc_device_description_t *ogc_alloc_desc(egc_input_device_t *device)
+ {
++    /* Called again when the device is resumed (its driver's init): it keeps
++     * the one it has */
++    for (int i = 0; i < ARRAY_SIZE(s_device_descriptions); i++) {
++        if (device->desc == &s_device_descriptions[i])
++            return &s_device_descriptions[i];
++    }
++
+     for (int i = 0; i < ARRAY_SIZE(s_device_descriptions); i++) {
+         if (s_device_descriptions[i].vendor_id == 0) {
+             device->desc = &s_device_descriptions[i];
+diff --git a/embedded-game-controller/backends/ogc_arm.c b/embedded-game-controller/backends/ogc_arm.c
+index 3e6d7e3..e6b0e7b 100644
+--- a/embedded-game-controller/backends/ogc_arm.c
++++ b/embedded-game-controller/backends/ogc_arm.c
+@@ -13,4 +13,11 @@ __attribute__((target("arm"))) void set_cpsr_c(u32 cpsr)
+ {
+     asm volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
+ }
++
++__attribute__((target("arm"))) u32 atomic_swap(volatile u32 *p, u32 val)
++{
++    u32 old;
++    asm volatile("swp %0, %1, [%2]" : "=&r"(old) : "r"(val), "r"(p) : "memory");
++    return old;
++}
+ #endif
+diff --git a/embedded-game-controller/backends/ogc_arm.h b/embedded-game-controller/backends/ogc_arm.h
+index be1741a..599e890 100644
+--- a/embedded-game-controller/backends/ogc_arm.h
++++ b/embedded-game-controller/backends/ogc_arm.h
+@@ -8,6 +8,8 @@
+ 
+ __attribute__((target("arm"))) u32 get_cpsr(void);
+ __attribute__((target("arm"))) void set_cpsr_c(u32 cpsr);
++/* Atomically store val at *p and return what was there (SWP) */
++__attribute__((target("arm"))) u32 atomic_swap(volatile u32 *p, u32 val);
+ 
+ #endif /* __arm__ */
+ 
+diff --git a/embedded-game-controller/usb_drivers/dragonrise.c b/embedded-game-controller/usb_drivers/dragonrise.c
+index fa0c427..340dbdf 100644
+--- a/embedded-game-controller/usb_drivers/dragonrise.c
++++ b/embedded-game-controller/usb_drivers/dragonrise.c
+@@ -44,10 +44,6 @@ enum dr_analog_axis_e {
+     DR_ANALOG_AXIS_COUNT
+ };
+ 
+-struct dr_private_data_t {
+-};
+-static_assert(sizeof(struct dr_private_data_t) <= EGC_INPUT_DEVICE_PRIVATE_DATA_SIZE);
+-
+ /* Map each button of the controller to an egc_gamepad_button_e */
+ static const egc_gamepad_button_e s_button_map[DR_BUTTON_COUNT] = {
+     [DR_BUTTON_UP] = EGC_GAMEPAD_BUTTON_DPAD_UP,
+@@ -102,6 +98,13 @@ static const egc_device_description_t s_device_description = {
+     .has_rumble = false,
+ };
+ 
++struct dr_private_data_t {
++    /* Input reads in flight. init() is called again when the device is
++     * resumed: it doesn't start another. (EGC zeroes this for a new device.) */
++    u8 reads;
++};
++static_assert(sizeof(struct dr_private_data_t) <= EGC_INPUT_DEVICE_PRIVATE_DATA_SIZE);
++
+ static int dr_request_data(egc_input_device_t *device);
+ 
+ static inline u8 dpad_to_buttons(u8 dpad)
+@@ -147,9 +150,13 @@ static inline void dr_get_analog_axis(const struct dr_input_report *report,
+ static void intr_transfer_cb(egc_usb_transfer_t *transfer)
+ {
+     egc_input_device_t *device = transfer->device;
++    struct dr_private_data_t *priv = (void *)device->private_data;
+     struct dr_input_report *report = (void *)transfer->data;
+     struct egc_input_state_t state;
+ 
++    if (priv->reads)
++        priv->reads--;
++
+     if (transfer->status == EGC_USB_TRANSFER_STATUS_COMPLETED) {
+         u32 buttons = dr_get_buttons(report);
+         state.gamepad.buttons =
+@@ -170,9 +177,19 @@ static void intr_transfer_cb(egc_usb_transfer_t *transfer)
+ 
+ static int dr_request_data(egc_input_device_t *device)
+ {
++    struct dr_private_data_t *priv = (void *)device->private_data;
++
++    if (priv->reads)
++        return 0;
++    /* Counted before it's issued: it may complete before this returns */
++    priv->reads++;
+     const egc_usb_transfer_t *transfer = egc_device_driver_issue_intr_transfer_async(
+         device, EGC_USB_ENDPOINT_IN | 1, NULL, 0, intr_transfer_cb);
+-    return transfer != NULL ? 0 : -1;
++    if (!transfer) {
++        priv->reads--;
++        return -1;
++    }
++    return 0;
+ }
+ 
+ static bool dr_driver_ops_probe(u16 vid, u16 pid)
+@@ -186,8 +203,14 @@ static bool dr_driver_ops_probe(u16 vid, u16 pid)
+ 
+ static int dr_driver_ops_init(egc_input_device_t *device, u16 vid, u16 pid)
+ {
++    struct dr_private_data_t *priv = (void *)device->private_data;
++
+     device->desc = &s_device_description;
+ 
++    /* Resumed: already reading */
++    if (priv->reads)
++        return 0;
++
+     /* Set a half-second timer to let the device stabilize before requesting
+      * updates */
+     egc_device_driver_set_timer(device, 1000 * 500, 0);
+diff --git a/embedded-game-controller/usb_drivers/sony_ds3.c b/embedded-game-controller/usb_drivers/sony_ds3.c
+index 7754d19..33df8bf 100644
+--- a/embedded-game-controller/usb_drivers/sony_ds3.c
++++ b/embedded-game-controller/usb_drivers/sony_ds3.c
+@@ -111,6 +111,9 @@ enum ds3_analog_axis_e {
+ struct ds3_private_data_t {
+     u8 leds;
+     bool rumble_on;
++    /* Input reads in flight. init() is called again when the device is
++     * resumed: it doesn't start another. (EGC zeroes this for a new device.) */
++    u8 reads;
+ };
+ static_assert(sizeof(struct ds3_private_data_t) <= EGC_INPUT_DEVICE_PRIVATE_DATA_SIZE);
+ 
+@@ -214,9 +217,13 @@ static inline void ds3_get_analog_axis(const struct ds3_input_report *report,
+ static void ds3_get_report_cb(egc_usb_transfer_t *transfer)
+ {
+     egc_input_device_t *device = transfer->device;
++    struct ds3_private_data_t *priv = (void *)device->private_data;
+     struct ds3_input_report *report = (void *)transfer->data;
+     struct egc_input_state_t state;
+ 
++    if (priv->reads)
++        priv->reads--;
++
+     if (transfer->status == EGC_USB_TRANSFER_STATUS_COMPLETED) {
+         u32 buttons = ds3_get_buttons(report);
+         state.gamepad.buttons =
+@@ -243,24 +250,46 @@ static void ds3_get_report_cb(egc_usb_transfer_t *transfer)
+ 
+ static int ds3_request_data(egc_input_device_t *device)
+ {
++    struct ds3_private_data_t *priv = (void *)device->private_data;
++
++    if (priv->reads)
++        return 0;
++    /* Counted before it's issued: it may complete before this returns */
++    priv->reads++;
+     const egc_usb_transfer_t *transfer = egc_device_driver_issue_ctrl_transfer_async(
+         device, EGC_USB_REQTYPE_INTERFACE_GET, EGC_USB_REQ_GETREPORT,
+         (EGC_USB_REPTYPE_INPUT << 8) | 0x01, 0, NULL, 0, ds3_get_report_cb);
+-    return transfer != NULL ? 0 : -1;
++    if (!transfer) {
++        priv->reads--;
++        return -1;
++    }
++    return 0;
+ }
+ 
+ static void ds3_set_operational_cb(egc_usb_transfer_t *transfer)
+ {
+     egc_input_device_t *device = transfer->device;
++    struct ds3_private_data_t *priv = (void *)device->private_data;
++
++    if (priv->reads)
++        priv->reads--;
+     ds3_request_data(device);
+ }
+ 
++/* Counts as a read: its callback starts them */
+ static int ds3_set_operational(egc_input_device_t *device)
+ {
++    struct ds3_private_data_t *priv = (void *)device->private_data;
++
++    priv->reads++;
+     const egc_usb_transfer_t *transfer = egc_device_driver_issue_ctrl_transfer_async(
+         device, EGC_USB_REQTYPE_INTERFACE_GET, EGC_USB_REQ_GETREPORT,
+         (EGC_USB_REPTYPE_FEATURE << 8) | 0xf2, 0, NULL, 0, ds3_set_operational_cb);
+-    return transfer != NULL ? 0 : -1;
++    if (!transfer) {
++        priv->reads--;
++        return -1;
++    }
++    return 0;
+ }
+ 
+ static int ds3_set_leds_rumble(egc_input_device_t *device, u8 leds, const struct ds3_rumble *rumble)
+@@ -325,6 +354,10 @@ int ds3_driver_ops_init(egc_input_device_t *device, u16 vid, u16 pid)
+     priv->leds = 0;
+     priv->rumble_on = false;
+ 
++    /* Resumed: already operational, and reading */
++    if (priv->reads)
++        return 0;
++
+     ret = ds3_set_operational(device);
+     if (ret < 0)
+         return ret;
+diff --git a/embedded-game-controller/usb_drivers/sony_ds4.c b/embedded-game-controller/usb_drivers/sony_ds4.c
+index aa65b9a..aa11f04 100644
+--- a/embedded-game-controller/usb_drivers/sony_ds4.c
++++ b/embedded-game-controller/usb_drivers/sony_ds4.c
+@@ -122,6 +122,9 @@ enum ds4_analog_axis_e {
+ struct ds4_private_data_t {
+     u8 led_color[3]; /* 0 - 32 */
+     bool rumble_on;
++    /* Input reads in flight. init() is called again when the device is
++     * resumed: it doesn't start another. (EGC zeroes this for a new device.) */
++    u8 reads;
+ };
+ static_assert(sizeof(struct ds4_private_data_t) <= EGC_INPUT_DEVICE_PRIVATE_DATA_SIZE);
+ 
+@@ -255,9 +258,13 @@ static inline int ds4_set_leds_rumble(egc_input_device_t *device, u8 r, u8 g, u8
+ static void ds4_request_data_cb(egc_usb_transfer_t *transfer)
+ {
+     egc_input_device_t *device = transfer->device;
++    struct ds4_private_data_t *priv = (void *)device->private_data;
+     struct ds4_input_report *report = (void *)transfer->data;
+     struct egc_input_state_t state;
+ 
++    if (priv->reads)
++        priv->reads--;
++
+     if (transfer->status == EGC_USB_TRANSFER_STATUS_COMPLETED && report->report_id == 0x01) {
+         u32 buttons = ds4_get_buttons(report);
+         state.gamepad.buttons =
+@@ -301,14 +308,25 @@ static void ds4_request_data_cb(egc_usb_transfer_t *transfer)
+         egc_device_driver_report_input(device, &state);
+     }
+ 
++    /* (Unless another read is in flight) */
+     ds4_request_data(device);
+ }
+ 
+ static inline int ds4_request_data(egc_input_device_t *device)
+ {
++    struct ds4_private_data_t *priv = (void *)device->private_data;
++
++    if (priv->reads)
++        return 0;
++    /* Counted before it's issued: it may complete before this returns */
++    priv->reads++;
+     const egc_usb_transfer_t *transfer = egc_device_driver_issue_intr_transfer_async(
+         device, EGC_USB_ENDPOINT_IN, NULL, 0, ds4_request_data_cb);
+-    return transfer != NULL ? 0 : -1;
++    if (!transfer) {
++        priv->reads--;
++        return -1;
++    }
++    return 0;
+ }
+ 
+ static int ds4_driver_update_leds_rumble(egc_input_device_t *device)

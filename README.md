@@ -68,6 +68,8 @@ _A Wii cIOS module that fakes Wiimotes from the input of USB game controllers._
    ```
 
 ##### 3) Build `FAKEMOTE.app`
+The configure step applies the fixes in `patches/` to the `embedded-game-controller` submodule (once).
+
 1. `mkdir build && cd build`
 2. Configure it with CMake. Two options:\
   &ensp;a. `arm-none-eabi-cmake ..`\
