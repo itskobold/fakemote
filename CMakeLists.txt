@@ -87,4 +87,31 @@ add_custom_command(
     COMMAND ${STRIPIOS} ${CMAKE_PROJECT_NAME}.elf ${CMAKE_BINARY_DIR}/FAKEMOTE.app
 )
 
+# Fixes to embedded-game-controller's USB backend and drivers that aren't
+# upstream yet (see patches/): applied to the submodule's working tree, once.
+# .gitmodules ignores the submodule's changes, so the tree (and the version
+# hash) stays clean.
+set(EGC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/embedded-game-controller)
+set(EGC_PATCHES ${CMAKE_CURRENT_SOURCE_DIR}/patches/egc-usb-fixes.patch)
+foreach(EGC_PATCH ${EGC_PATCHES})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${EGC_PATCH})
+    # (safe.directory: the tree may belong to another user, in a container)
+    execute_process(
+        COMMAND git -c safe.directory=* -C ${EGC_DIR} apply --reverse --check ${EGC_PATCH}
+        RESULT_VARIABLE EGC_PATCH_APPLIED
+        OUTPUT_QUIET ERROR_QUIET
+    )
+    if(NOT EGC_PATCH_APPLIED EQUAL 0)
+        execute_process(
+            COMMAND git -c safe.directory=* -C ${EGC_DIR} apply ${EGC_PATCH}
+            RESULT_VARIABLE EGC_PATCH_FAILED
+        )
+        if(NOT EGC_PATCH_FAILED EQUAL 0)
+            message(FATAL_ERROR "Can't apply ${EGC_PATCH} to ${EGC_DIR}: "
+                "refresh the patch, or drop it if egc has the fixes now")
+        endif()
+        message(STATUS "Applied ${EGC_PATCH}")
+    endif()
+endforeach()
+
 add_subdirectory(embedded-game-controller)

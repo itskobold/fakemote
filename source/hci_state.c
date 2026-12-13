@@ -167,16 +167,26 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
 
     switch (opcode) {
     case HCI_CMD_CREATE_CON:
-        /* TODO */
-        assert(0);
+        /* To a real device (a Wii Remote found by an inquiry): nothing to
+         * translate. The fake Wiimotes' are handled above. */
         break;
         TRANSLATE_CON_HANDLE(HCI_CMD_DISCONNECT, hci_discon_cp)
     case HCI_CMD_WRITE_SCAN_ENABLE: {
         hci_write_scan_enable_cp *cp = payload;
         hci_page_scan_enable = cp->scan_enable;
         dbglog(DL_PAGE_SCAN, cp->scan_enable, 0, 0);
+        /* A Bluetooth DS4 connects by paging the Wii, whatever the stack is
+         * doing (looking for devices, say): page scan stays on, and the other
+         * connection requests the stack didn't want are rejected by bt_ds4 */
+        if (bt_ds4_num_listed() > 0 && !(cp->scan_enable & HCI_PAGE_SCAN_ENABLE)) {
+            cp->scan_enable |= HCI_PAGE_SCAN_ENABLE;
+            os_sync_after_write(&cp->scan_enable, sizeof(cp->scan_enable));
+        }
         break;
     }
+    case HCI_CMD_INQUIRY_CANCEL:
+        fake_wiimote_mgr_inquiry(false);
+        break;
     case HCI_CMD_WRITE_UNIT_CLASS: {
         hci_write_unit_class_cp *cp = payload;
         hci_unit_class[0] = cp->uclass[0];
@@ -266,6 +276,16 @@ void hci_state_handle_hci_event_from_controller(void *data, u32 length)
     }
 
     switch (hdr->event) {
+    case HCI_EVENT_COMMAND_STATUS: {
+        hci_command_status_ep *ep = payload;
+        /* The stack looks for devices: fake Wiimotes asked to be found answer */
+        if (le16toh(ep->opcode) == HCI_CMD_INQUIRY && ep->status == 0)
+            fake_wiimote_mgr_inquiry(true);
+        break;
+    }
+    case HCI_EVENT_INQUIRY_COMPL:
+        fake_wiimote_mgr_inquiry(false);
+        break;
     case HCI_EVENT_CON_COMPL: {
         hci_con_compl_ep *ep = payload;
         /* The BT controller sent us the *physical* HCI handle for the new connection.
@@ -314,7 +334,20 @@ void hci_state_handle_hci_event_from_controller(void *data, u32 length)
     case HCI_EVENT_COMMAND_COMPL: {
         hci_command_compl_ep *ep = payload;
         u16 opcode = le16toh(ep->opcode);
-        if (opcode == HCI_CMD_READ_STORED_LINK_KEY) {
+        if (opcode == HCI_CMD_READ_BUFFER_SIZE) {
+            hci_read_buffer_size_rp *rp = (void *)((u8 *)ep + sizeof(*ep));
+            /* Our packets to the Bluetooth DS4s use the controller's ACL buffers
+             * too: the stack mustn't count on those */
+            if (rp->status == 0) {
+                u16 num = le16toh(rp->num_acl_pkts);
+                int kept = bt_ds4_reserve_acl_buffers(num);
+                dbglog(DL_ACL_RESERVED, 0, num - kept, kept);
+                if (kept) {
+                    rp->num_acl_pkts = htole16(num - kept);
+                    os_sync_after_write(rp, sizeof(*rp));
+                }
+            }
+        } else if (opcode == HCI_CMD_READ_STORED_LINK_KEY) {
             hci_read_stored_link_key_rp *rp = (void *)((u8 *)ep + sizeof(*ep));
             u16 max_num_keys = le16toh(rp->max_num_keys);
             u16 num_keys_read = le16toh(rp->num_keys_read);
@@ -405,7 +438,13 @@ void hci_state_handle_acl_data_out_request_from_host(void *data, u32 length, boo
     }
 
     ret = hci_virt_con_handle_get_phys(virt, &phys);
-    assert(ret);
+    if (!ret) {
+        /* A connection that just went away (a fake Wiimote we disconnected,
+         * with the stack's data already on its way): drop it */
+        dbglog(DL_ACL_DROPPED, 0, virt, 0);
+        *fwd_to_usb = false;
+        return;
+    }
     hdr->con_handle = htole16(HCI_MK_CON_HANDLE(phys, pb, pc));
 
     LOG_DEBUG("    v 0x%x -> p 0x%x\n", virt, phys);

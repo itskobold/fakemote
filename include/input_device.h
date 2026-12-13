@@ -21,12 +21,16 @@ void input_devices_tick(void);
 /** Used by input devices **/
 
 void input_device_handle_added(egc_input_device_t *device, void *userdata);
+/* The same, for bt_ds4.c: false if there is no room for it (or no description) */
+bool input_device_add(egc_input_device_t *device);
 void input_device_handle_removed(egc_input_device_t *device, void *userdata);
 void input_device_handle_updated(egc_input_device_t *device, void *userdata);
 
 /** Used by fake Wiimotes and fake Wiimote manager **/
 
 input_device_t *input_device_get_unassigned(void);
+/* One without a fake Wiimote that asked to be found (PS, or 1 + 2), or NULL */
+input_device_t *input_device_get_discoverable(void);
 
 void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *wiimote);
 void input_device_release_wiimote(input_device_t *input_device);

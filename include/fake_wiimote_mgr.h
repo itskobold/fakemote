@@ -15,6 +15,9 @@ void fake_wiimote_mgr_tick_devices(void);
 
 /** Used by the HCI state tracker **/
 
+/* The stack's inquiry (looking for discoverable devices) started or ended */
+void fake_wiimote_mgr_inquiry(bool active);
+
 /* Proceesses and returns true if the HCI command targeted a fake wiimote */
 bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr);
 

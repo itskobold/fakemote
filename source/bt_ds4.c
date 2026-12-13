@@ -89,6 +89,7 @@
 #define HCI_ROLE_MASTER         0x00
 #define HCI_ERR_LIMITED_RESOURCES 0x0D
 #define HCI_ERR_REMOTE_USER_TERMINATED 0x13
+#define HCI_ERR_REMOTE_LOW_RESOURCES   0x14
 
 /* ACL packet boundary flags */
 #define ACL_PB_CONTINUE         0x1
@@ -138,6 +139,10 @@
 #define HOST_COMMAND_TIMEOUT    (1 * 200)
 #define ACL_COMPLETION_TIMEOUT  (1 * 200)
 #define MAX_ACL_IN_FLIGHT       2
+/* Controller ACL buffers kept from the software stack for our packets: output
+ * reports for each connection, and room for L2CAP signalling */
+#define ACL_SIGNALLING_ROOM 2
+#define ACL_BUFFERS_WANTED  (BT_DS4_MAX_CONNECTIONS * MAX_ACL_IN_FLIGHT + ACL_SIGNALLING_ROOM)
 
 #define RX_BUFFER_SIZE          128
 
@@ -214,6 +219,10 @@ static u16 cmd_in_flight;     /* opcode, 0 if none */
 static u32 cmd_in_flight_ticks;
 static u16 host_cmd_in_flight; /* opcode of the software stack's command, 0 if none */
 static u32 host_cmd_ticks;
+static u16 cmd_timed_out; /* our command that timed out: its late reply is ours too */
+
+/* Controller ACL buffers kept for us (bt_ds4_reserve_acl_buffers()), 0 if unknown */
+static int acl_buffers;
 
 /* Same as the USB DS4 driver */
 static const egc_device_description_t ds4_description = {
@@ -382,8 +391,18 @@ static bool handle_command_done(u16 opcode)
 {
     if (opcode != 0 && opcode == cmd_in_flight) {
         cmd_in_flight = 0;
+        cmd_timed_out = 0;
         bt_ds4_platform_release_held_commands();
         return true;
+    }
+    /* The late reply to one of ours that timed out: the software stack never
+     * sent it (unless it has one of the same in flight, which gets it) */
+    if (opcode != 0 && opcode == cmd_timed_out) {
+        cmd_timed_out = 0;
+        if (opcode != host_cmd_in_flight) {
+            dbglog(DL_CMD_LATE, 0, opcode, 0);
+            return true;
+        }
     }
     if (opcode != 0 && opcode == host_cmd_in_flight) {
         host_cmd_in_flight = 0;
@@ -741,6 +760,15 @@ static void try_send_output(conn_t *conn)
 
     if (!conn->hid_up || !conn->output_dirty || conn->acl_in_flight >= MAX_ACL_IN_FLIGHT)
         return;
+    /* Within the controller buffers kept for us, leaving room for signalling */
+    if (acl_buffers) {
+        int total = 0,
+            limit = acl_buffers > ACL_SIGNALLING_ROOM ? acl_buffers - ACL_SIGNALLING_ROOM : 1;
+        for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+            total += conns[i].acl_in_flight;
+        if (total >= limit)
+            return;
+    }
     memset(buf, 0, sizeof(buf));
     buf[0] = HIDP_DATA_OUTPUT;
     rep[0] = DS4_REPORT_FULL;
@@ -786,8 +814,15 @@ static void hid_start(conn_t *conn)
     dev->state.gamepad.touch_points[0].x = -1;
     dev->state.gamepad.touch_points[1].x = -1;
     conn->got_input = false;
+    if (!input_device_add(dev)) {
+        /* Rather than stay connected, lit and doing nothing: off, as a Wiimote
+         * the console has no room for */
+        log_bdaddr("no free input device slot", conn->bdaddr);
+        dbglog(DL_DS4_NO_SLOT, conn - conns, 0, 0);
+        queue_disconnect(conn, HCI_ERR_REMOTE_LOW_RESOURCES);
+        return;
+    }
     conn->device_added = true;
-    input_device_handle_added(dev, NULL);
 }
 
 static void read_touch(const u8 *f, egc_point_t *point)
@@ -849,18 +884,7 @@ static void parse_input(conn_t *conn, const u8 *d, bool full)
     if (d[6] & 0x02)
         b |= BIT(EGC_GAMEPAD_BUTTON_TOUCHPAD);
 
-    /* Share + Options: save the diagnostic log, and flash the light bar green */
-    u32 save_combo = BIT(EGC_GAMEPAD_BUTTON_BACK) | BIT(EGC_GAMEPAD_BUTTON_START);
-    if ((b & save_combo) == save_combo && (state->gamepad.buttons & save_combo) != save_combo) {
-        /* Green if saved, red if not */
-        bool saved = dbglog_save() > 0;
-        conn->led[0] = saved ? 0 : 32;
-        conn->led[1] = saved ? 32 : 0;
-        conn->led[2] = 0;
-        conn->output_dirty = true;
-        try_send_output(conn);
-    }
-
+    /* (Share + Options, which saves the diagnostic log, is input_device.c's) */
     state->gamepad.buttons = b;
     state->gamepad.axes[EGC_GAMEPAD_AXIS_LEFTX] = egc_u8_to_s16(d[0]);
     state->gamepad.axes[EGC_GAMEPAD_AXIS_LEFTY] = egc_u8_to_s16(255 - d[1]);
@@ -1015,6 +1039,11 @@ bool bt_ds4_hold_reset(void)
     return true;
 }
 
+bool bt_ds4_is_stale_handle(u16 handle)
+{
+    return is_stale(handle);
+}
+
 bool bt_ds4_filter_stale_acl(u16 handle)
 {
     if (!is_stale(handle)) {
@@ -1083,12 +1112,20 @@ int bt_ds4_num_listed(void)
     return num_listed;
 }
 
+int bt_ds4_reserve_acl_buffers(int num_acl_pkts)
+{
+    /* Without DS4s the software stack keeps them all; never take more than half */
+    acl_buffers = num_listed ? MIN2(ACL_BUFFERS_WANTED, num_acl_pkts / 2) : 0;
+    return acl_buffers;
+}
+
 void bt_ds4_reset(void)
 {
     for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
         if (conns[i].state != CONN_FREE)
             conn_teardown(&conns[i]);
     cmd_head = cmd_count = 0;
+    cmd_timed_out = 0;
     reset_hold_ticks = 0;
     for (int i = 0; i < MAX_STALE_HANDLES; i++)
         stale_handles[i] = 0;
@@ -1211,8 +1248,18 @@ int bt_ds4_filter_hci_event(u8 *ev, int len)
         return len;
 
     case EV_CON_REQ: /* bdaddr, class of device, link type */
-        if (plen < 10 || !is_listed(p))
+        if (plen < 10)
             return len;
+        if (!is_listed(p)) {
+            /* Page scan is kept on for the DS4s (hci_state.c): the stack has
+             * it off, and wouldn't see this request on a real controller */
+            if (num_listed > 0 && !bt_ds4_platform_host_page_scan()) {
+                dbglog(DL_PAGE_REJECT, 0, 0, 0);
+                queue_reject(p, HCI_ERR_LIMITED_RESOURCES);
+                return 0;
+            }
+            return len;
+        }
         if (p[9] != HCI_LINK_ACL) {
             queue_reject(p, HCI_ERR_LIMITED_RESOURCES);
             return 0;
@@ -1394,6 +1441,7 @@ void bt_ds4_tick(void)
 {
     if (cmd_in_flight && ++cmd_in_flight_ticks > HCI_COMMAND_TIMEOUT) {
         LOG_DEBUG("BT DS4: HCI command 0x%04x timed out\n", cmd_in_flight);
+        cmd_timed_out = cmd_in_flight;
         cmd_in_flight = 0;
         bt_ds4_platform_release_held_commands();
     }
@@ -1405,7 +1453,7 @@ void bt_ds4_tick(void)
         reset_hold_ticks = 0;
         bt_ds4_platform_release_held_commands();
     }
-        if (host_cmd_in_flight && ++host_cmd_ticks > HOST_COMMAND_TIMEOUT)
+    if (host_cmd_in_flight && ++host_cmd_ticks > HOST_COMMAND_TIMEOUT)
         host_cmd_in_flight = 0;
     try_send_hci_command();
 

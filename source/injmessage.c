@@ -5,19 +5,19 @@
 #include "syscalls.h"
 #include "utils.h"
 
-#define INJMESSAGE_HEAP_SIZE (4 * 1024)
-
 /* Heap to allocate messages that we inject into the ReadyQ to send them to the /dev/usb/oh1 user,
- * which is the bluetooth stack beneath the WPAD library of games/apps */
-static u8 injmessages_heap_data[INJMESSAGE_HEAP_SIZE] ATTRIBUTE_ALIGN(32);
+ * which is the bluetooth stack beneath the WPAD library of games/apps. Its memory is given by
+ * main.c (INJMESSAGE_HEAP_SIZE bytes). */
 static int injmessages_heap_id;
+static u8 *injmessages_heap_data;
 
-int injmessage_init_heap(void)
+int injmessage_init_heap(void *mem)
 {
     int ret;
 
     /* Initialize heap for inject messages */
-    ret = os_heap_create(injmessages_heap_data, sizeof(injmessages_heap_data));
+    injmessages_heap_data = mem;
+    ret = os_heap_create(mem, INJMESSAGE_HEAP_SIZE);
     if (ret < 0)
         return ret;
     injmessages_heap_id = ret;
@@ -273,6 +273,44 @@ int inject_hci_event_auth_compl(u8 status, u16 con_handle)
     return inject_msg_to_usb_intr_ready_queue(msg);
 }
 
+int inject_hci_event_encryption_change(u16 con_handle, u8 enable)
+{
+    hci_encryption_change_ep *ep;
+    injmessage *msg = alloc_hci_event_msg((void *)&ep, HCI_EVENT_ENCRYPTION_CHANGE, sizeof(*ep));
+    if (!msg)
+        return IOS_ENOMEM;
+
+    ep->status = 0;
+    ep->con_handle = htole16(con_handle);
+    ep->encryption_enable = enable;
+
+    return inject_msg_to_usb_intr_ready_queue(msg);
+}
+
+int inject_hci_event_inquiry_result(const bdaddr_t *bdaddr, u8 uclass0, u8 uclass1, u8 uclass2)
+{
+    hci_inquiry_result_ep *ep;
+    hci_inquiry_response *rsp;
+    injmessage *msg =
+        alloc_hci_event_msg((void *)&ep, HCI_EVENT_INQUIRY_RESULT, sizeof(*ep) + sizeof(*rsp));
+    if (!msg)
+        return IOS_ENOMEM;
+
+    /* One response, as a Wii Remote in discoverable mode (1 + 2) gives */
+    ep->num_responses = 1;
+    rsp = (void *)((u8 *)ep + sizeof(*ep));
+    rsp->bdaddr = *bdaddr;
+    rsp->page_scan_rep_mode = 1;
+    rsp->page_scan_period_mode = 0;
+    rsp->page_scan_mode = 0;
+    rsp->uclass[0] = uclass0;
+    rsp->uclass[1] = uclass1;
+    rsp->uclass[2] = uclass2;
+    rsp->clock_offset = htole16(0x3818);
+
+    return inject_msg_to_usb_intr_ready_queue(msg);
+}
+
 int inject_hci_event_remote_name_req_compl(u8 status, const bdaddr_t *bdaddr, const char *name)
 {
     hci_remote_name_req_compl_ep *ep;
@@ -404,6 +442,24 @@ int inject_l2cap_connect_req(u16 hci_con_handle, u16 psm, u16 scid)
     /* Fill message data */
     req->psm = htole16(psm);
     req->scid = htole16(scid);
+
+    return inject_msg_to_usb_bulk_in_ready_queue(msg);
+}
+
+int inject_l2cap_connect_rsp(u16 hci_con_handle, u8 ident, u16 dcid, u16 scid, u16 result)
+{
+    injmessage *msg;
+    l2cap_con_rsp_cp *rsp;
+
+    msg =
+        alloc_l2cap_cmd_msg((void **)&rsp, hci_con_handle, L2CAP_CONNECT_RSP, ident, sizeof(*rsp));
+    if (!msg)
+        return IOS_ENOMEM;
+
+    rsp->dcid = htole16(dcid);
+    rsp->scid = htole16(scid);
+    rsp->result = htole16(result);
+    rsp->status = htole16(L2CAP_NO_INFO);
 
     return inject_msg_to_usb_bulk_in_ready_queue(msg);
 }

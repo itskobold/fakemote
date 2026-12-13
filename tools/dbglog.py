@@ -55,17 +55,17 @@ def describe(code, a, b, c):
     if code == 10:
         return f"DS4 TIMEOUT    slot {a} HID setup"
     if code == 11:
-        return f"input added    slot {a}"
+        return f"input added    slot {a} ({ {1: 'USB', 2: 'Bluetooth'}.get(b, f'connection {b}') })"
     if code == 12:
         return f"input removed  slot {a} (had fake Wiimote: {b})"
     if code == 13:
-        return f"fake assigned  fake Wiimote {a}"
+        return f"fake assigned  fake Wiimote {a}" + (" (discoverable: the stack is looking for devices)" if b else "")
     if code == 14:
         return f"fake con req   fake Wiimote {a} offered to the stack"
     if code == 15:
-        return f"fake accepted  fake Wiimote {a}"
+        return f"fake accepted  fake Wiimote {a} (handle 0x{b:03X})"
     if code == 16:
-        return f"fake REJECTED  fake Wiimote {a}"
+        return f"fake REJECTED  fake Wiimote {a} (reason 0x{b:02X})"
     if code == 17:
         return f"fake disconn   fake Wiimote {a} (baseband state {b})"
     if code == 18:
@@ -73,6 +73,8 @@ def describe(code, a, b, c):
     if code == 19:
         return f"fake LEDs      fake Wiimote {a} LEDs 0x{b:X}"
     if code == 20:
+        if b:
+            return f"fake TIMEOUT   fake Wiimote {a}: discoverable, but the stack never connected to it"
         return f"fake TIMEOUT   fake Wiimote {a}: the stack never answered the connection request"
     if code == 21:
         return f"log saved      result {b}"
@@ -80,6 +82,41 @@ def describe(code, a, b, c):
         return f"STALE link     handle 0x{b:03X} from before this IOS: disconnecting it"
     if code == 23:
         return f"reset held     until the DS4s are disconnected"
+    if code == 24:
+        why = "no description from EGC" if a else "no free slot"
+        return f"INPUT NOT ADDED {why} ({ {1: 'USB', 2: 'Bluetooth'}.get(b, f'connection {b}') })"
+    if code == 25:
+        return f"DS4 REJECTED   slot {a}: no free input slot, disconnecting it"
+    if code == 26:
+        return f"USB DS4 idle   input slot {a} gave up its fake Wiimote (a Bluetooth DS4 is connected)"
+    if code == 27:
+        return f"fake TIMEOUT   fake Wiimote {a}: accepted, but the stack never opened its HID channels"
+    if code == 28:
+        return f"ACL dropped    stack's data for handle 0x{b:03X}, a connection that is gone"
+    if code == 29:
+        state = {0: "inactive", 1: "connection request not sent yet", 2: "connected", 3: "discoverable"}.get(b, b)
+        return f"LATE ANSWER    to fake Wiimote {a} ({state}): passed to the dongle"
+    if code == 30:
+        return f"ACL held       data for handle 0x{b:03X} before its Connection Complete"
+    if code == 31:
+        return f"late reply     to our timed-out {op(b)}, swallowed"
+    if code == 32:
+        return f"ACL buffers    stack gets {b}, the DS4s keep {c}"
+    if code == 33:
+        return f"inquiry        {'STARTED: the stack is looking for devices' if a else 'ended'}"
+    if code == 34:
+        return f"fake found     fake Wiimote {a} reported to the stack's inquiry"
+    if code == 35:
+        return f"fake host con  the stack connected to fake Wiimote {a} (handle 0x{b:03X})"
+    if code == 36:
+        psm = {1: "SDP", 0x11: "HID control", 0x13: "HID interrupt"}.get(b, f"PSM 0x{b:X}")
+        res = {0: "accepted", 2: "PSM not supported", 4: "refused: already open"}.get(c, f"result {c}")
+        return f"fake channel   the stack opened {psm} on fake Wiimote {a}: {res}"
+    if code == 37:
+        what = {2: "service search", 4: f"attributes from 0x{c:X}"}.get(b, f"PDU {b}")
+        return f"fake SDP       fake Wiimote {a}: {what}"
+    if code == 38:
+        return f"page rejected  a connection request while the stack had page scan off"
     return f"code {code} a={a} b=0x{b:04X} c=0x{c:04X}"
 
 data = open(sys.argv[1] if len(sys.argv) > 1 else "/Volumes/WII/ds4wiibt.log", "rb").read()
@@ -87,6 +124,10 @@ magic, nxt, now, saves = struct.unpack(">4sIII", data[:16])
 assert magic == b"DS4L", magic
 print(f"{nxt} events logged, saved {saves} time(s), at {now * 5 / 1000:.2f} s")
 first = max(0, nxt - N)
+# Times are 16-bit, in 20 ms units: they wrap every 21.8 minutes. Count back
+# from when the log was saved (now, 32-bit, 5 ms ticks).
+now_t = now // 4
 for k in range(first, nxt):
     t, code, a, b, c = struct.unpack(">HBBHH", data[32 + (k % N) * 8: 32 + (k % N) * 8 + 8])
+    t = now_t - ((now_t - t) & 0xFFFF)
     print(f"{t * 0.02:9.2f} s  {describe(code, a, b, c)}")

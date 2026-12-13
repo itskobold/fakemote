@@ -4,9 +4,9 @@
 #include "types.h"
 
 /* A small ring of events, to diagnose Bluetooth DS4 and fake Wiimote problems
- * on the console. Holding Share + Options on a Bluetooth DS4 saves it to the
- * NAND (the light bar flashes green), and ds4pair copies it to the SD card.
- * tools/dbglog.py decodes it. */
+ * on the console. Holding Share + Options on any controller (USB or Bluetooth)
+ * saves it to the NAND (a DS4's light bar flashes green, red if it failed), and
+ * ds4pair copies it to the SD card. tools/dbglog.py decodes it. */
 #define DBGLOG_PATH "/shared2/sys/ds4wiibt.log"
 
 enum {
@@ -20,26 +20,48 @@ enum {
     DL_DS4_UP,        /* HID channels open, input device added: a: connection slot */
     DL_DS4_DOWN,      /* connection gone: a: slot, b: 1 if it had an input device */
     DL_DS4_SETUP_TO,  /* HID setup timed out: a: slot */
-    DL_INPUT_ADD,     /* a: input device slot */
+    DL_INPUT_ADD,     /* a: input device slot, b: connection (1 USB, 2 Bluetooth) */
     DL_INPUT_REMOVE,  /* a: input device slot, b: 1 if it had a fake Wiimote */
-    DL_FAKE_ASSIGN,   /* a: fake Wiimote, b: input device slot */
+    DL_FAKE_ASSIGN,   /* a: fake Wiimote, b: 1 if discoverable (the stack looks for devices) */
     DL_FAKE_CONREQ,   /* connection request injected: a: fake Wiimote */
     DL_FAKE_ACCEPT,   /* a: fake Wiimote, b: virtual handle */
-    DL_FAKE_REJECT,   /* a: fake Wiimote */
+    DL_FAKE_REJECT,   /* a: fake Wiimote, b: reason */
     DL_FAKE_DISC,     /* a: fake Wiimote, b: baseband state */
     DL_FAKE_UP,       /* HID channels to the stack open: a: fake Wiimote */
     DL_FAKE_LEDS,     /* a: fake Wiimote, b: LEDs */
-    DL_FAKE_TIMEOUT,  /* the stack didn't answer the connection request: a: fake Wiimote */
+    DL_FAKE_TIMEOUT,  /* the stack didn't answer the connection request (b: 0) or connect
+                       * to the discoverable fake Wiimote (b: 1): a: fake Wiimote */
     DL_SAVED,         /* the log was saved: b: result */
     DL_STALE,         /* data on a connection from before this IOS: b: handle */
     DL_RESET_HOLD,    /* the stack's reset held while the DS4s disconnect */
+    DL_INPUT_FULL,    /* an input device not added: a: 0 no free slot, 1 no description;
+                       * b: connection */
+    DL_DS4_NO_SLOT,   /* a Bluetooth DS4 disconnected for want of an input slot: a: slot */
+    DL_USB_IGNORED,   /* a USB DS4 gave up its fake Wiimote to a Bluetooth DS4: a: input slot */
+    DL_FAKE_LINK_TO,  /* the stack never opened the fake Wiimote's HID channels: a: fake Wiimote */
+    DL_ACL_DROPPED,   /* the stack's ACL data on a connection that is gone: b: handle */
+    DL_FAKE_LATE_ANSWER, /* the stack accepted/rejected a fake Wiimote with no request
+                          * outstanding (passed on): a: fake Wiimote, b: baseband state */
+    DL_ACL_HELD,         /* ACL data on a handle not known yet, held for its Connection
+                          * Complete: b: handle */
+    DL_CMD_LATE,         /* a late reply to our timed-out HCI command, swallowed: b: opcode */
+    DL_ACL_RESERVED,     /* controller ACL buffers kept for the DS4s: b: the stack's, c: ours */
+    DL_INQUIRY,          /* the stack's inquiry: a: 1 started, 0 ended */
+    DL_FAKE_FOUND,       /* inquiry result for a discoverable fake Wiimote: a: fake Wiimote */
+    DL_FAKE_HOST_CON,    /* the stack connected to a fake Wiimote: a: fake Wiimote, b: handle */
+    DL_FAKE_L2CAP_IN,    /* the stack opened a channel: a: fake Wiimote, b: PSM, c: result */
+    DL_FAKE_SDP,         /* SDP answered: a: fake Wiimote, b: request PDU, c: continuation */
+    DL_PAGE_REJECT,      /* a connection request while the stack had page scan off, rejected */
 };
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 void dbglog_tick(void);
 /* Called once by main() at start: creates the file if it doesn't exist */
 void dbglog_create_file(void);
-/* Saves the log to the NAND: returns the os_write() result */
+/* Saves the log to the NAND: returns the os_write() result. The write is
+ * synchronous, from the OH1 hook (the Share + Options combo): Bluetooth traffic
+ * stops for as long as it takes (tens of ms), which a game can notice. It's a
+ * diagnostic: save when the problem is on screen, not during play. */
 int dbglog_save(void);
 
 #endif
