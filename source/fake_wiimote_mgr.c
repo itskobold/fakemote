@@ -392,6 +392,22 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
         }
         break;
     }
+    case HCI_CMD_EXIT_SNIFF_MODE: {
+        /* WPAD takes a Wiimote out of sniff mode before it streams to its
+         * speaker, and retries until it's done: without this, the command went
+         * to the controller (with no connection handle to translate), which
+         * refused it, and no sound was ever streamed */
+        hci_exit_sniff_mode_cp *cp = payload;
+        con_handle = le16toh(cp->con_handle);
+        if (does_hci_con_handle_belong_to_fake_wiimote(con_handle)) {
+            ret = inject_hci_event_command_status(HCI_CMD_EXIT_SNIFF_MODE);
+            assert(ret == IOS_OK);
+            ret = inject_hci_event_mode_change(con_handle, 0x00 /* active mode */, 0);
+            assert(ret == IOS_OK);
+            handled = true;
+        }
+        break;
+    }
     case HCI_CMD_WRITE_LINK_POLICY_SETTINGS: {
         hci_write_link_policy_settings_cp *cp = payload;
         con_handle = le16toh(cp->con_handle);

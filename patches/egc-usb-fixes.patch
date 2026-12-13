@@ -393,7 +393,7 @@ index 7754d19..33df8bf 100644
      if (ret < 0)
          return ret;
 diff --git a/embedded-game-controller/usb_drivers/sony_ds4.c b/embedded-game-controller/usb_drivers/sony_ds4.c
-index aa65b9a..aa11f04 100644
+index aa65b9a..8acdcf4 100644
 --- a/embedded-game-controller/usb_drivers/sony_ds4.c
 +++ b/embedded-game-controller/usb_drivers/sony_ds4.c
 @@ -122,6 +122,9 @@ enum ds4_analog_axis_e {
@@ -447,3 +447,13 @@ index aa65b9a..aa11f04 100644
  }
  
  static int ds4_driver_update_leds_rumble(egc_input_device_t *device)
+@@ -317,7 +335,8 @@ static int ds4_driver_update_leds_rumble(egc_input_device_t *device)
+ 
+     u8 r = priv->led_color[0], g = priv->led_color[1], b = priv->led_color[2];
+ 
+-    return ds4_set_leds_rumble(device, r, g, b, priv->rumble_on * 192, 0);
++    /* Both motors, for a Wii Remote's one: as strong as fakemote's Bluetooth DS4 */
++    return ds4_set_leds_rumble(device, r, g, b, priv->rumble_on * 0xFF, priv->rumble_on * 0x60);
+ }
+ 
+ bool ds4_driver_ops_probe(u16 vid, u16 pid)

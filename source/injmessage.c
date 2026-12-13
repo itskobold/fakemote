@@ -38,6 +38,15 @@ static inline injmessage *injmessage_alloc(void **data, u16 size)
     return msg;
 }
 
+void *injmessage_copy(const void *data, u16 size)
+{
+    void *d;
+    injmessage *msg = injmessage_alloc(&d, size);
+    if (msg)
+        memcpy(d, data, size);
+    return msg;
+}
+
 void injmessage_free(void *msg)
 {
     os_heap_free(injmessages_heap_id, msg);
@@ -85,13 +94,18 @@ static injmessage *alloc_hci_acl_msg(void **acl_payload, u16 hci_con_handle, u16
 
 int inject_hci_event_command_status(u16 opcode)
 {
+    return inject_hci_event_command_status_error(opcode, 0);
+}
+
+int inject_hci_event_command_status_error(u16 opcode, u8 status)
+{
     hci_command_status_ep *ep;
     injmessage *msg = alloc_hci_event_msg((void *)&ep, HCI_EVENT_COMMAND_STATUS, sizeof(*ep));
     if (!msg)
         return IOS_ENOMEM;
 
     /* Fill event data */
-    ep->status = 0;
+    ep->status = status;
     ep->num_cmd_pkts = 1;
     ep->opcode = htole16(opcode);
 

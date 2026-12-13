@@ -74,6 +74,11 @@ typedef struct fake_wiimote_t {
     u16 acc_x, acc_y, acc_z;
     /* Rumble */
     bool rumble_on;
+    /* Speaker */
+    u8 speaker_regs[SPEAKER_NUM_REGS];
+    bool speaker_muted;
+    bool speaker_playing; /* on and not muted, as the input device was told */
+    s32 adpcm_predictor, adpcm_step;
     /* IR camera */
     struct wiimote_ir_camera_registers_t ir_regs;
     struct ir_dot_t ir_dots[2];

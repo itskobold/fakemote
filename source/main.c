@@ -71,15 +71,26 @@ int orig_msg_queueid;
 static int periodic_timer_id;
 static int periodic_timer_cookie;
 
+/* SYSCONF, read and patched by main() before the OH1 hooks are installed. The
+ * module's memory is fixed and nearly full: once main() is done with it, the
+ * injected message heap (ensure_initalized(), from the hooks) and the data of
+ * the hand down messages (only used from the hooks) use it. */
+static u8 boot_buffer[CONF_SIZE] ATTRIBUTE_ALIGN(32);
+#define usb_intr_hand_down_msg_data    (boot_buffer + INJMESSAGE_HEAP_SIZE)
+#define usb_bulk_in_hand_down_msg_data (usb_intr_hand_down_msg_data + HAND_DOWN_MSG_DATA_SIZE)
+static_assert(INJMESSAGE_HEAP_SIZE % 32 == 0 && HAND_DOWN_MSG_DATA_SIZE % 32 == 0,
+              "hand down message data not aligned");
+static_assert(sizeof(boot_buffer) >= INJMESSAGE_HEAP_SIZE + 2 * HAND_DOWN_MSG_DATA_SIZE,
+              "boot buffer too small");
+
 /* ipcmessages used when we return from IOS_ReceiveMessage hook to communicate with the USB BT
  * dongle */
-static u8 usb_intr_hand_down_msg_data[HAND_DOWN_MSG_DATA_SIZE] ATTRIBUTE_ALIGN(32);
 static u8 usb_intr_hand_down_msg_ioctlv_0_data = EP_HCI_EVENT;
 static u16 usb_intr_hand_down_msg_ioctlv_1_data;
 static ioctlv usb_intr_hand_down_msg_ioctlvs[3] = {
     { &usb_intr_hand_down_msg_ioctlv_0_data, sizeof(usb_intr_hand_down_msg_ioctlv_0_data) },
     { &usb_intr_hand_down_msg_ioctlv_1_data, sizeof(usb_intr_hand_down_msg_ioctlv_1_data) },
-    {          &usb_intr_hand_down_msg_data,          sizeof(usb_intr_hand_down_msg_data) }
+    { usb_intr_hand_down_msg_data, HAND_DOWN_MSG_DATA_SIZE }
 };
 static ipcmessage usb_intr_hand_down_msg = {
     .command = IOS_IOCTLV,
@@ -92,13 +103,12 @@ static ipcmessage usb_intr_hand_down_msg = {
 };
 static bool usb_intr_hand_down_msg_pending = false;
 
-static u8 usb_bulk_in_hand_down_msg_data[HAND_DOWN_MSG_DATA_SIZE] ATTRIBUTE_ALIGN(32);
 static u8 usb_bulk_in_hand_down_msg_ioctlv_0_data = EP_ACL_DATA_IN;
 static u16 usb_bulk_in_hand_down_msg_ioctlv_1_data;
 static ioctlv usb_bulk_in_hand_down_msg_ioctlvs[3] = {
     { &usb_bulk_in_hand_down_msg_ioctlv_0_data, sizeof(usb_bulk_in_hand_down_msg_ioctlv_0_data) },
     { &usb_bulk_in_hand_down_msg_ioctlv_1_data, sizeof(usb_bulk_in_hand_down_msg_ioctlv_1_data) },
-    {          &usb_bulk_in_hand_down_msg_data,          sizeof(usb_bulk_in_hand_down_msg_data) }
+    { usb_bulk_in_hand_down_msg_data, HAND_DOWN_MSG_DATA_SIZE }
 };
 static ipcmessage usb_bulk_in_hand_down_msg = {
     .command = IOS_IOCTLV,
@@ -111,7 +121,7 @@ static ipcmessage usb_bulk_in_hand_down_msg = {
 };
 static bool usb_bulk_in_hand_down_msg_pending = false;
 
-static void *ready_usb_intr_msg_queue_data[8];
+static void *ready_usb_intr_msg_queue_data[32]; /* (events copied for the stack too) */
 static int ready_usb_intr_msg_queue_id;
 static ipcmessage *pending_usb_intr_msg_queue_data[8];
 static int pending_usb_intr_msg_queue_id;
@@ -125,8 +135,8 @@ static int pending_usb_bulk_in_msg_queue_id;
 
 /* ipcmessages we send to the BT dongle ourselves. OH1 handles them like the
  * software stack's (we post them to its queue) and replies to us. */
-#define OWN_MSG_COUNT     4
-#define OWN_MSG_DATA_SIZE 96
+#define OWN_MSG_COUNT     8 /* an audio report's ACL packets take what they can, 2 left */
+#define OWN_MSG_DATA_SIZE 128 /* an audio report's ACL packets: 4 + 117 bytes */
 typedef struct {
     ipcmessage msg; /* first */
     ioctlv vector[7];
@@ -168,12 +178,14 @@ static int rearm_intr_cookie;
 static int rearm_bulk_in_cookie;
 static bool rearm_intr_needed;
 static bool rearm_bulk_in_needed;
+/* Our HCI event read is handed down again as soon as it completes, whether the
+ * software stack has a read waiting or not (what it reads is queued for it,
+ * copied): the controller's events for the DS4s (its packets completed, which
+ * pace the audio) don't wait for the stack. Not while the hand down message
+ * itself is queued for the stack (no room for a copy): its data is in use. */
+static bool intr_hand_down_configured;
+static bool intr_hand_down_queued;
 
-/* SYSCONF, read and patched by main() before the OH1 hooks are installed. The
- * module's memory is fixed and nearly full: once main() is done with it, the
- * injected message heap uses it (ensure_initalized(), from the hooks). */
-static u8 boot_buffer[CONF_SIZE] ATTRIBUTE_ALIGN(32);
-static_assert(sizeof(boot_buffer) >= INJMESSAGE_HEAP_SIZE, "boot buffer too small");
 
 /* Function prototypes */
 
@@ -261,15 +273,15 @@ int bt_ds4_platform_send_hci_command(const void *data, u16 len)
     return own_msg_post(m, len);
 }
 
+/* USBV0 bulk message to the ACL OUT endpoint */
 int bt_ds4_platform_send_acl(const void *data, u16 len)
 {
     own_msg_t *m = own_msg_alloc(len);
     if (!m)
         return -1;
-    /* USBV0 bulk message to the ACL OUT endpoint */
+    memcpy(m->data, data, len);
     m->bEndpoint = EP_ACL_DATA_OUT;
     m->blk_length = len;
-    memcpy(m->data, data, len);
     m->vector[0] = (ioctlv){ &m->bEndpoint, sizeof(m->bEndpoint) };
     m->vector[1] = (ioctlv){ &m->blk_length, sizeof(m->blk_length) };
     m->vector[2] = (ioctlv){ m->data, len };
@@ -277,6 +289,14 @@ int bt_ds4_platform_send_acl(const void *data, u16 len)
     m->msg.ioctlv.num_in = 2;
     m->msg.ioctlv.num_io = 1;
     return own_msg_post(m, len);
+}
+
+int bt_ds4_platform_free_msgs(void)
+{
+    int n = 0;
+    for (int i = 0; i < OWN_MSG_COUNT; i++)
+        n += !own_msgs[i].used;
+    return oh1_bt_fd < 0 ? 0 : n;
 }
 
 /* Our HCI command completed: let the software stack's held commands through */
@@ -421,6 +441,11 @@ static inline int copy_and_ack_ipcmessage(ipcmessage *pend_msg, void *ready_msg)
     int retval;
     void *ready_data;
 
+    if (ready_msg == &usb_intr_hand_down_msg && intr_hand_down_queued) {
+        /* (Its data delivered just below: it can go down again) */
+        intr_hand_down_queued = false;
+        request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+    }
     if (is_message_injected(ready_msg)) {
         ready_data = ((injmessage *)ready_msg)->data;
         retval = ((injmessage *)ready_msg)->size;
@@ -456,9 +481,12 @@ static int handle_bulk_intr_pending_message(ipcmessage *pend_msg, u16 size, ipcm
     } else {
         /* Push the received message to the PendingQ */
         ret = os_message_queue_send(pending_queue_id, pend_msg, IOS_MESSAGE_NOBLOCK);
-        if ((ret == IOS_OK) && !*hand_down_msg_pending) {
+        if ((ret == IOS_OK) && !*hand_down_msg_pending &&
+            !(hand_down_msg == &usb_intr_hand_down_msg && intr_hand_down_queued)) {
             /* Hand down to OH1 a copy of the message for it to fill it from real USB data */
             configure_hand_down_msg(hand_down_msg, pend_msg->fd, size);
+            if (hand_down_msg == &usb_intr_hand_down_msg)
+                intr_hand_down_configured = true;
             *ret_msg = hand_down_msg;
             *hand_down_msg_pending = true;
         } else {
@@ -500,8 +528,17 @@ static bool rearm_read(bool *needed, ipcmessage *hand_down_msg, bool *hand_down_
     if (*hand_down_msg_pending)
         return false;
     if (os_message_queue_receive(pending_queue_id, (void *)&pend_msg, IOS_MESSAGE_NOBLOCK) !=
-        IOS_OK)
-        return false;
+        IOS_OK) {
+        /* No read of the stack's: ours anyway, for HCI events */
+        if (hand_down_msg != &usb_intr_hand_down_msg || !intr_hand_down_configured ||
+            intr_hand_down_queued)
+            return false;
+        configure_hand_down_msg(hand_down_msg, hand_down_msg->fd,
+                                *(u16 *)hand_down_msg->ioctlv.vector[1].data);
+        *ret_msg = hand_down_msg;
+        *hand_down_msg_pending = true;
+        return true;
+    }
     wLength = *(u16 *)pend_msg->ioctlv.vector[1].data;
     *ret_msg = NULL;
     handle_bulk_intr_pending_message(pend_msg, wLength, ret_msg, ready_queue_id, pending_queue_id,
@@ -648,7 +685,7 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
 {
     int ret;
     ioctlv *vector;
-    void *data;
+    void *data = NULL;
 
     if (ready_msg == &usb_intr_hand_down_msg) {
         usb_intr_hand_down_msg_pending = 0;
@@ -688,8 +725,36 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
             retry_held_acl(false);
         }
         ready_msg->result = retval;
-        ret = handle_bulk_intr_ready_message(ready_msg, pending_usb_intr_msg_queue_id,
-                                             ready_usb_intr_msg_queue_id);
+        {
+            /* To the stack's read waiting, or else a copy queued for its
+             * next: either way ours goes down again at once */
+            ipcmessage *pend_msg;
+            void *copy;
+            if (os_message_queue_receive(pending_usb_intr_msg_queue_id, (void *)&pend_msg,
+                                         IOS_MESSAGE_NOBLOCK) == IOS_OK) {
+                ret = copy_and_ack_ipcmessage(pend_msg, ready_msg);
+                request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+                return ret;
+            }
+            if (retval > 0 && (copy = injmessage_copy(data, retval)) != NULL) {
+                ret = os_message_queue_send(ready_usb_intr_msg_queue_id, copy,
+                                            IOS_MESSAGE_NOBLOCK);
+                if (ret == IOS_OK) {
+                    request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+                    return ret;
+                }
+                injmessage_free(copy);
+            }
+        }
+        if (retval <= 0) {
+            /* An error (of a read of ours, the stack's fd closed, say): not the
+             * stack's to see; its next read sets ours up again */
+            intr_hand_down_configured = false;
+            return IOS_OK;
+        }
+        /* No room for a copy: this message waits for the stack's next read */
+        intr_hand_down_queued = true;
+        ret = os_message_queue_send(ready_usb_intr_msg_queue_id, ready_msg, IOS_MESSAGE_NOBLOCK);
         return ret;
     } else if (ready_msg == &usb_bulk_in_hand_down_msg) {
         usb_bulk_in_hand_down_msg_pending = 0;

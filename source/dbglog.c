@@ -2,7 +2,8 @@
 #include "syscalls.h"
 #include "utils.h"
 
-#define DBGLOG_ENTRIES 96
+/* As many as PairMyDS4 copies (1024 bytes, the header included) */
+#define DBGLOG_ENTRIES 124
 #define DBGLOG_MAGIC   0x4453344C /* "DS4L" */
 
 static struct {
@@ -21,8 +22,12 @@ static struct {
 } dlog ATTRIBUTE_ALIGN(32);
 
 static u32 ticks;
+/* An event the same as one of the last few isn't logged again (a retry loop
+ * would fill the log): how many weren't, logged before the next new one */
+#define DBGLOG_REPEAT_WINDOW 12
+static u16 repeats;
 
-void dbglog(u8 code, u8 a, u16 b, u16 c)
+static void put(u8 code, u8 a, u16 b, u16 c)
 {
     int i = dlog.next % DBGLOG_ENTRIES;
 
@@ -32,6 +37,27 @@ void dbglog(u8 code, u8 a, u16 b, u16 c)
     dlog.e[i].b = b;
     dlog.e[i].c = c;
     dlog.next++;
+}
+
+void dbglog(u8 code, u8 a, u16 b, u16 c)
+{
+    if (code != DL_SAVED) {
+        u32 n = dlog.next < DBGLOG_REPEAT_WINDOW ? dlog.next : DBGLOG_REPEAT_WINDOW;
+        for (u32 k = 1; k <= n; k++) {
+            int i = (dlog.next - k) % DBGLOG_ENTRIES;
+            if (dlog.e[i].code == code && dlog.e[i].a == a && dlog.e[i].b == b &&
+                dlog.e[i].c == c) {
+                if (repeats < 0xFFFF)
+                    repeats++;
+                return;
+            }
+        }
+    }
+    if (repeats) {
+        put(DL_REPEATS, 0, repeats, 0);
+        repeats = 0;
+    }
+    put(code, a, b, c);
 }
 
 void dbglog_tick(void)
@@ -62,6 +88,10 @@ int dbglog_save(void)
 {
     int fd, ret;
 
+    if (repeats) {
+        put(DL_REPEATS, 0, repeats, 0);
+        repeats = 0;
+    }
     dlog.magic = DBGLOG_MAGIC;
     dlog.now = ticks;
     dlog.saves++;

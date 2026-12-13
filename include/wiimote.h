@@ -70,6 +70,7 @@
 
 /* I2C addresses */
 #define EEPROM_I2C_ADDR    0x50
+#define SPEAKER_I2C_ADDR   0x51
 #define EXTENSION_I2C_ADDR 0x52
 #define CAMERA_I2C_ADDR    0x58
 
@@ -237,6 +238,22 @@ struct wiimote_output_report_read_data_t {
     u16 address;
     u16 size;
 } ATTRIBUTE_PACKED;
+
+/* Speaker (source: Dolphin emulator). Its registers: 0x00 data (what report
+ * 0x18 writes), 0x02 format, 0x03 sample rate divider (little-endian), 0x05
+ * volume, 0x08 play. The sample rate is the divider's dividend over it. */
+#define SPEAKER_NUM_REGS        10
+#define SPEAKER_REG_FORMAT      0x02
+#define SPEAKER_REG_RATE        0x03
+#define SPEAKER_REG_VOLUME      0x05
+#define SPEAKER_REG_PLAY        0x08
+#define SPEAKER_FORMAT_ADPCM    0x00 /* 4-bit Yamaha ADPCM */
+#define SPEAKER_FORMAT_PCM      0x40 /* 8-bit signed */
+#define SPEAKER_ADPCM_DIVIDEND  6000000
+#define SPEAKER_PCM_DIVIDEND    12000000
+#define SPEAKER_ADPCM_MAX_VOLUME 0x7F
+#define SPEAKER_PCM_MAX_VOLUME  0xFF
+#define SPEAKER_DATA_MAX        20 /* bytes in a report 0x18 */
 
 /* IR camera */
 

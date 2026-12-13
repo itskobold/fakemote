@@ -5,7 +5,7 @@ Usage: tools/dbglog.py [path to ds4wiibt.log]
 """
 import struct, sys
 
-N = 96
+N = 96 # entries, older logs; newer ones: from the file's size
 HCI_EVENTS = {0x03: "Connection_Complete", 0x04: "Connection_Request", 0x05: "Disconnection_Complete",
               0x06: "Authentication_Complete", 0x08: "Encryption_Change", 0x0E: "Command_Complete",
               0x0F: "Command_Status", 0x12: "Role_Change", 0x14: "Mode_Change", 0x15: "Return_Link_Keys",
@@ -117,10 +117,53 @@ def describe(code, a, b, c):
         return f"fake SDP       fake Wiimote {a}: {what}"
     if code == 38:
         return f"page rejected  a connection request while the stack had page scan off"
+    if code == 39:
+        if a == 1:
+            return f"ACL buffers    speaker on: ACL packets of {b} bytes, {c} buffers kept for the DS4s"
+        return f"ACL size       the controller's ACL packets: {b} bytes, {c} of them"
+    if code == 40:
+        if b:
+            return f"DS4 speaker    slot {a} ON"
+        return f"DS4 speaker    slot {a} off ({c & 0xff} audio reports sent, {c >> 8} silent ones skipped)"
+    if code == 41:
+        why = {0: "sent", 1: "NOT SENT: ACL packets too small", 2: "SEND FAILED",
+               3: "NOT SENT: the link has no multi-slot packets, or is in sniff mode"}.get(c, f"result {c}")
+        return f"DS4 audio      slot {a}: first report at {b} Hz: {why}"
+    if code == 42:
+        fmt = {0x00: "ADPCM", 0x40: "PCM"}.get(c >> 8, f"format 0x{c >> 8:02X}")
+        return (f"fake speaker   fake Wiimote {a}: {'enabled' if b & 1 else 'disabled'}"
+                f"{', muted' if b & 2 else ''} ({fmt}, volume 0x{c & 0xff:02X})")
+    if code == 43:
+        if b == 0:
+            return (f"AUDIO TOO SLOW slot {a}: reports keep completing late ({c * 5} ms):"
+                    f" no more audio on this connection")
+        part = ", the report not all sent" if b & 0x200 else ""
+        return (f"AUDIO STUCK    slot {a}: its packets never completed ({b & 0xff} in flight{part},"
+                f" {c} free messages): no more audio on this connection")
+    if code == 44:
+        what, status = b & 0xff, b >> 8
+        st = f" FAILED 0x{status:02X}" if status else ""
+        if what == 1:
+            return f"DS4 link       slot {a}: packet types 0x{c:04X}{st}"
+        if what == 2:
+            return f"DS4 link       slot {a}: max slots {c}"
+        mode = {0: "active", 1: "hold", 2: "SNIFF", 3: "park"}.get(c >> 12, c >> 12)
+        return f"DS4 link       slot {a}: {mode} mode, interval {(c & 0xfff) * 0.625:.1f} ms{st}"
+    if code == 49:
+        return f"DS4 audio      slot {a}: samples arrive at {b} Hz (the rate register says {c} Hz)"
+    if code == 48:
+        return f"DS4 audio      slot {a}: {b} samples lost (link too slow), longest wait for a packet {c * 5} ms"
+    if code == 47:
+        return f"DS4 audio      slot {a}: first report completed, {b * 5} ms after it was started"
+    if code == 46:
+        return f"  ...          {b} repeats of the events above (not logged)"
+    if code == 45:
+        return f"NO CONNECTION  stack command {op(b)} for handle 0x{c:03X}: refused (Unknown Connection ID)"
     return f"code {code} a={a} b=0x{b:04X} c=0x{c:04X}"
 
 data = open(sys.argv[1] if len(sys.argv) > 1 else "/Volumes/WII/ds4wiibt.log", "rb").read()
 magic, nxt, now, saves = struct.unpack(">4sIII", data[:16])
+N = (len(data) - 32) // 8
 assert magic == b"DS4L", magic
 print(f"{nxt} events logged, saved {saves} time(s), at {now * 5 / 1000:.2f} s")
 first = max(0, nxt - N)

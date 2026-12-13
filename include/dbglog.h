@@ -52,6 +52,30 @@ enum {
     DL_FAKE_L2CAP_IN,    /* the stack opened a channel: a: fake Wiimote, b: PSM, c: result */
     DL_FAKE_SDP,         /* SDP answered: a: fake Wiimote, b: request PDU, c: continuation */
     DL_PAGE_REJECT,      /* a connection request while the stack had page scan off, rejected */
+    DL_ACL_SIZE,         /* the controller's ACL packets: b: largest data, c: number */
+    DL_SPK,              /* a Bluetooth DS4's speaker: a: slot, b: 1 on, 0 off; c (off): audio
+                          * reports sent, silent ones skipped << 8 (each up to 255) */
+    DL_SPK_AUDIO,        /* its first audio report since on: a: slot, b: sample rate, c: 0
+                          * sent, else why not: 1 ACL packets too small, 2 send failed */
+    DL_FAKE_SPEAKER,     /* a fake Wiimote's speaker: a: fake Wiimote, b: 1 enabled | 2 muted,
+                          * c: format << 8 | volume */
+    DL_SPK_STUCK,        /* an audio report's packets didn't complete: audio stopped for the
+                          * connection (the log is saved): a: slot, b: 0x100 | packets in
+                          * flight (| 0x200: the report not all sent), c: free own messages.
+                          * b 0: they complete too slowly for the audio (c: the last one's
+                          * ticks), stopped too */
+    DL_LINK,             /* a Bluetooth DS4's link: a: slot, b: what | status << 8:
+                          * 1 packet types changed (c: types), 2 max slots (c),
+                          * 3 mode changed (c: mode << 12 | interval in slots) */
+    DL_HOST_CMD_NO_HANDLE, /* the stack's command for a connection handle with no real
+                            * connection, refused: b: opcode, c: handle */
+    DL_REPEATS,          /* b events not logged since the last new one: each the same as
+                          * one of the 12 before it (a retry loop, say) */
+    DL_SPK_DONE,         /* the first audio report since the speaker went on completed:
+                          * a: slot, b: ticks (5 ms) after it was started */
+    DL_SPK_STATS,        /* the speaker went off: a: slot, b: samples lost (the link too
+                          * slow), c: the longest wait for a completed packet (ticks) */
+    DL_SPK_RATE,         /* the samples' rate measured: a: slot, b: Hz, c: the register's */
 };
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);

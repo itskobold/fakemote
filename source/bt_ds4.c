@@ -26,6 +26,7 @@
 #include "dbglog.h"
 #include "driver_api.h"
 #include "input_device.h"
+#include "sbc_enc.h"
 #include "utils.h"
 
 /* HCI event codes */
@@ -79,11 +80,19 @@
 #define OP_REJECT_CON           0x040A
 #define OP_LINK_KEY_REPLY       0x040B
 #define OP_PIN_CODE_NEG_REPLY   0x040E
+#define OP_CHANGE_CON_PACKET_TYPE 0x040F
 #define OP_WRITE_LINK_SUPERVISION_TIMEOUT 0x0C37
 /* If the console stops answering (its Bluetooth module is reset when the IOS
  * is reloaded, without telling anyone), the DS4 gives up after this long and
  * can reconnect. Its default is 20 s, during which it is stuck. 2 s, in slots. */
 #define DS4_LINK_SUPERVISION_TIMEOUT 0x0C80
+/* An accepted connection uses one-slot packets (17 bytes of DM1) until the
+ * host asks for more, as the software stack does for a Wiimote's: an audio
+ * report wouldn't fit in the link's time. DM1, DH1, DM3, DH3, DM5, DH5 (and
+ * the EDR ones, whose bits are "don't use"), the stack's own value. */
+#define DS4_PACKET_TYPES        0xCC18
+#define PKT_MULTI_SLOT          0xCC00 /* DM3, DH3, DM5, DH5 */
+#define HCI_MODE_SNIFF          0x02
 
 #define HCI_LINK_ACL            0x01
 #define HCI_ROLE_MASTER         0x00
@@ -125,12 +134,35 @@
 #define DS4_VID                 0x054c
 #define DS4_PID                 0x05c4
 #define DS4_REPORT_FULL         0x11
+/* 0x12 - 0x19 are 0x11 with more (microphone audio) after the same state */
+#define DS4_REPORT_FULL_LAST    0x19
 #define DS4_REPORT_BASIC        0x01
 #define DS4_FEATURE_CALIBRATION 0x05 /* reading it switches the DS4 to full reports */
 #define DS4_OUTPUT_LEN          78   /* report 0x11, CRC included */
 #define DS4_TOUCHPAD_W          1920
 #define DS4_TOUCHPAD_H          940
 #define DS4_ACC_RES_PER_G       8192
+/* Output report 0x11 */
+#define DS4_HW_CONTROL          0xC0 /* HID, CRC32 */
+#define DS4_POLL_MS_AUDIO       8    /* input every 8 ms while audio flows: air time for it */
+#define DS4_AUDIO_ON            0xA0
+#define DS4_AUDIO_LATCH         0x85 /* byte 25 of the 0x11, with the audio path on (DS4 Sound Link) */
+#define DS4_FLAGS_MOTOR_LIGHT   0x03 /* motor and light bar fields valid */
+#define DS4_FLAGS_VOLUME        0xF0 /* headphone L/R, microphone, speaker volumes valid */
+/* A Wii Remote has one motor, stronger than the DS4's light one at 192 */
+#define DS4_RUMBLE_LIGHT        0xFF /* right motor */
+#define DS4_RUMBLE_HEAVY        0x60 /* left motor */
+#define DS4_SPEAKER_VOLUME      0x4F /* the highest DS4 Sound Link documents */
+/* Output report 0x17: SBC audio for the speaker. 6 header bytes, 4 SBC frames
+ * (32 ms at 16 kHz), padding, CRC32. */
+#define DS4_REPORT_AUDIO        0x17
+#define DS4_AUDIO_LEN           462
+#define DS4_AUDIO_FRAMES        4
+#define DS4_AUDIO_SAMPLES       (DS4_AUDIO_FRAMES * SBC_FRAME_SAMPLES)
+/* The SBC's rate (sbc_enc.c): 16 kHz, half the data of 32 kHz, which the link
+ * didn't keep up with in ACL packets of 80 bytes. Far above the Wii Remote's. */
+#define DS4_AUDIO_RATE          16000
+#define DS4_AUDIO_TARGET_SPEAKER 0x02
 
 /* Timings, in ticks of 5 ms */
 #define ACCEPT_TIMEOUT          (5 * 200)  /* Connection Request to Connection Complete */
@@ -138,13 +170,41 @@
 #define HCI_COMMAND_TIMEOUT     (2 * 200)
 #define HOST_COMMAND_TIMEOUT    (1 * 200)
 #define ACL_COMPLETION_TIMEOUT  (1 * 200)
-#define MAX_ACL_IN_FLIGHT       2
+#define MAX_ACL_IN_FLIGHT       6 /* an audio report's packets (pipelined) and a 0x11 */
 /* Controller ACL buffers kept from the software stack for our packets: output
  * reports for each connection, and room for L2CAP signalling */
-#define ACL_SIGNALLING_ROOM 2
+#define ACL_SIGNALLING_ROOM 1
 #define ACL_BUFFERS_WANTED  (BT_DS4_MAX_CONNECTIONS * MAX_ACL_IN_FLIGHT + ACL_SIGNALLING_ROOM)
 
 #define RX_BUFFER_SIZE          128
+
+/* The speaker's samples (at the fake Wiimote's rate) waiting to be resampled
+ * and sent: 85 ms at the 6 kHz the stack streams at, against the link's stalls */
+#define SPK_FIFO_SIZE   512 /* a power of 2 */
+/* No more samples for this long: the sound is over, send what's left */
+#define SPK_FLUSH_TICKS 8
+/* Reports whose samples are all within this are silence: not sent (games
+ * stream silence between sounds, and the radio has better things to do) */
+#define SPK_SILENCE     64
+/* The samples' real rate is measured over this long from the first ones (the
+ * rate register's may not be what the stack streams at): 100 ms */
+#define SPK_MEASURE_TICKS 20
+/* An audio report's packets not complete after this long: something is wrong
+ * (the controller isn't sending them): no more audio on the connection, rather
+ * than hold the buffers and messages everything else needs */
+#define AUDIO_STUCK_TICKS 50
+/* Messages left for HCI commands and output reports while audio is sent */
+#define AUDIO_SPARE_MSGS  2
+/* An audio report's L2CAP frame (header, HIDP byte, report) */
+#define AUDIO_FRAME_LEN (4 + 1 + DS4_AUDIO_LEN)
+/* Its ACL packets carry this much of it at most: a report in 4. Their USB
+ * transfers (121 bytes) are two USB packets as an output report's (87 bytes)
+ * are: larger ones (343 bytes) jammed the dongle's ACL OUT endpoint for good.
+ * Each fits one 3-slot radio packet (DH3: 183 bytes). Copied into our messages
+ * (OWN_MSG_DATA_SIZE) as those are. */
+#define AUDIO_FRAG      117
+_Static_assert(4 + AUDIO_FRAG < 128, "two USB packets of 64 bytes at most");
+#define DEFAULT_ACL_MTU 339 /* the Wii's controller */
 
 enum { CH_SDP, CH_CTRL, CH_INTR, NUM_CHANNELS };
 static const u16 channel_psm[NUM_CHANNELS] = { 0x0001, 0x0011, 0x0013 };
@@ -182,9 +242,42 @@ typedef struct {
     bool device_added;
     bool got_input;
     u8 led[3];
-    u8 rumble;
+    bool rumble_on;
+    /* Rumble was turned on, and that isn't sent yet: a pulse shorter than an
+     * output report's round trip is sent too, as a Wii Remote would feel it */
+    bool rumble_pulse;
     bool output_dirty;
+    /* Speaker */
+    bool spk_on;    /* the fake Wiimote's speaker is on and not muted */
+    bool spk_used;  /* it was on: the 0x11 reports carry the volumes */
+    bool spk_primed; /* a sound has started: send as soon as a report is ready */
+    u16 spk_frame;  /* SBC frames sent (the silent ones skipped don't count) */
+    u16 spk_idle;   /* ticks since the last samples */
+    u32 spk_rate;   /* the samples' rate: the register's, then the measured one */
+    u32 spk_reg_rate; /* the rate register's */
+    u32 spk_meas_start, spk_meas_samples; /* ticks, samples since the first ones */
+    bool spk_measuring, spk_measured;
+    u32 spk_step;   /* input samples per output sample, Q16 */
+    u32 spk_phase;  /* between spk_fifo[spk_rd] and the next sample, Q16 */
+    u16 spk_rd, spk_count;
+    u8 spk_reports, spk_skipped; /* for the log, up to 255 */
+    bool spk_logged;
+    s16 spk_fifo[SPK_FIFO_SIZE];
+    sbc_enc_t sbc;
     u8 acl_in_flight;
+    /* Packets to complete before audio_pkt[] is free again (they complete in
+     * the order they were sent: those before its audio report, and its own) */
+    /* The first audio report since the speaker went on: packets to complete
+     * before it has (for the log), and ticks since it started */
+    u8 audio_pending;
+    u8 audio_wait_ticks;
+    bool audio_done_logged;
+    u16 spk_dropped;    /* samples lost (the FIFO full: the link slower than the audio) */
+    u8 spk_max_gap;     /* the longest wait for a completed packet while it played */
+    u16 audio_len, audio_pos; /* the audio report being sent: its bytes, those sent */
+    bool audio_stuck;
+    u16 pkt_type;       /* the link's packet types: 0 until the controller says */
+    u8 link_mode;       /* active, hold, sniff, park */
     u32 acl_wait_ticks;
     u8 rx[RX_BUFFER_SIZE];
     u16 rx_len, rx_total;
@@ -208,7 +301,7 @@ static u8 next_stale;
 static u16 reset_hold_ticks;
 
 /* Our HCI commands, sent one at a time */
-#define CMD_QUEUE_SIZE 6
+#define CMD_QUEUE_SIZE 8
 #define CMD_MAX_LEN    32
 static struct {
     u16 len;
@@ -223,6 +316,15 @@ static u16 cmd_timed_out; /* our command that timed out: its late reply is ours 
 
 /* Controller ACL buffers kept for us (bt_ds4_reserve_acl_buffers()), 0 if unknown */
 static int acl_buffers;
+/* The controller's largest ACL packet data */
+static u16 acl_mtu = DEFAULT_ACL_MTU;
+
+/* An audio report's ACL packets, sent from here (not copied): it isn't reused
+ * until they complete (audio_pending) */
+static u8 audio_pkt[512] ATTRIBUTE_ALIGN(32);
+static conn_t *audio_owner;
+static u32 now_ticks; /* bt_ds4_tick()s */
+static s16 audio_pcm[SBC_FRAME_SAMPLES];
 
 /* Same as the USB DS4 driver */
 static const egc_device_description_t ds4_description = {
@@ -417,7 +519,8 @@ static int send_l2cap(conn_t *conn, u16 cid, const u8 *data, u16 len)
 {
     u8 buf[8 + 1 + DS4_OUTPUT_LEN];
 
-    if (len > sizeof(buf) - 8)
+    /* (Not between the ACL packets of an audio report) */
+    if (len > sizeof(buf) - 8 || conn->audio_len)
         return -1;
     wr16(buf, conn->handle | (ACL_PB_START << 12));
     wr16(buf + 2, len + 4);
@@ -751,41 +854,218 @@ static u32 crc32_le(u32 crc, const u8 *buf, int len)
     return ~crc;
 }
 
+/* Whether n more ACL packets can be sent on the connection: within the
+ * controller buffers kept for us, leaving room for signalling */
+static bool acl_room(const conn_t *conn, int n)
+{
+    int total = 0, limit;
+
+    if (conn->acl_in_flight + n > MAX_ACL_IN_FLIGHT)
+        return false;
+    if (!acl_buffers)
+        return true;
+    limit = acl_buffers > ACL_SIGNALLING_ROOM ? acl_buffers - ACL_SIGNALLING_ROOM : 1;
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
+        total += conns[i].acl_in_flight;
+    /* (With nothing in flight, what we kept is enough for an audio report) */
+    return total ? total + n <= limit : n <= acl_buffers;
+}
+
+/* The report's CRC32 (over the HIDP byte too) in its last 4 bytes */
+static void seal_report(u8 *buf, int len)
+{
+    u32 crc = crc32_le(0, buf, len - 4);
+    for (int i = 0; i < 4; i++)
+        buf[len - 4 + i] = crc >> (8 * i);
+}
+
 /* Output report 0x11 on the interrupt channel, as Linux hid-playstation sends it */
 static void try_send_output(conn_t *conn)
 {
     u8 buf[1 + DS4_OUTPUT_LEN];
     u8 *rep = buf + 1;
-    u32 crc;
+    bool rumble = conn->rumble_on || conn->rumble_pulse;
 
-    if (!conn->hid_up || !conn->output_dirty || conn->acl_in_flight >= MAX_ACL_IN_FLIGHT)
+    if (!conn->hid_up || !conn->output_dirty || !acl_room(conn, 1))
         return;
-    /* Within the controller buffers kept for us, leaving room for signalling */
-    if (acl_buffers) {
-        int total = 0,
-            limit = acl_buffers > ACL_SIGNALLING_ROOM ? acl_buffers - ACL_SIGNALLING_ROOM : 1;
-        for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
-            total += conns[i].acl_in_flight;
-        if (total >= limit)
-            return;
-    }
     memset(buf, 0, sizeof(buf));
     buf[0] = HIDP_DATA_OUTPUT;
     rep[0] = DS4_REPORT_FULL;
-    rep[1] = 0xC0;          /* HID, CRC32 */
-    rep[3] = 0x01 | 0x02;   /* motor and light bar fields valid */
-    rep[6] = conn->rumble;  /* right (light) motor */
-    rep[7] = 0;             /* left (heavy) motor */
+    rep[1] = DS4_HW_CONTROL;
+    rep[3] = DS4_FLAGS_MOTOR_LIGHT;
+    rep[6] = rumble ? DS4_RUMBLE_LIGHT : 0;
+    rep[7] = rumble ? DS4_RUMBLE_HEAVY : 0;
     rep[8] = conn->led[0];
     rep[9] = conn->led[1];
     rep[10] = conn->led[2];
-    crc = crc32_le(0, buf, 1 + DS4_OUTPUT_LEN - 4);
-    rep[74] = crc;
-    rep[75] = crc >> 8;
-    rep[76] = crc >> 16;
-    rep[77] = crc >> 24;
-    if (send_l2cap(conn, conn->ch[CH_INTR].rcid, buf, sizeof(buf)) == 0)
-        conn->output_dirty = false;
+    if (conn->spk_used) {
+        /* The speaker's volume (the headphones' and microphone's 0), and the
+         * audio path on while it plays */
+        rep[3] |= DS4_FLAGS_VOLUME;
+        if (conn->spk_on) {
+            rep[1] |= DS4_POLL_MS_AUDIO;
+            rep[2] = DS4_AUDIO_ON;
+            rep[24] = DS4_SPEAKER_VOLUME;
+            rep[25] = DS4_AUDIO_LATCH;
+        }
+    }
+    seal_report(buf, sizeof(buf));
+    if (send_l2cap(conn, conn->ch[CH_INTR].rcid, buf, sizeof(buf)) == 0) {
+        /* A pulse that's over: off again */
+        conn->output_dirty = rumble && !conn->rumble_on;
+        conn->rumble_pulse = false;
+    }
+}
+
+/* ---- speaker ---- */
+
+/* The next n samples at 16 kHz, linearly interpolated from the FIFO's (0 once
+ * it's empty) */
+static void spk_resample(conn_t *conn, s16 *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        s32 a = 0, b = 0;
+        if (conn->spk_count) {
+            a = b = conn->spk_fifo[conn->spk_rd];
+            if (conn->spk_count > 1)
+                b = conn->spk_fifo[(conn->spk_rd + 1) & (SPK_FIFO_SIZE - 1)];
+        }
+        out[i] = a + (((b - a) * (s32)(conn->spk_phase >> 1)) >> 15);
+        conn->spk_phase += conn->spk_step;
+        while (conn->spk_phase >= 0x10000 && conn->spk_count) {
+            conn->spk_phase -= 0x10000;
+            conn->spk_rd = (conn->spk_rd + 1) & (SPK_FIFO_SIZE - 1);
+            conn->spk_count--;
+        }
+        /* Out of samples: the next ones start a new sound */
+        if (!conn->spk_count)
+            conn->spk_phase = 0;
+    }
+}
+
+/* Whether audio_pkt[] holds a report not all sent yet */
+static bool audio_pkt_busy(void)
+{
+    return audio_owner && audio_owner->state == CONN_CONNECTED && audio_owner->audio_len;
+}
+
+/* Send what's left of the audio report at audio_pkt + 4, an ACL packet at a
+ * time as controller buffers and our messages allow (two of those are kept for
+ * HCI commands). Nothing else goes on the connection meanwhile. */
+static void audio_continue(conn_t *conn)
+{
+    u8 buf[4 + AUDIO_FRAG];
+    u16 frag = MIN2(acl_mtu, AUDIO_FRAG);
+
+    while (conn->audio_pos < conn->audio_len) {
+        u16 chunk = MIN2(frag, conn->audio_len - conn->audio_pos);
+        if (!acl_room(conn, 1) || bt_ds4_platform_free_msgs() <= AUDIO_SPARE_MSGS)
+            return; /* the rest after the next completed packets, or tick */
+        wr16(buf, conn->handle | ((conn->audio_pos ? ACL_PB_CONTINUE : ACL_PB_START) << 12));
+        wr16(buf + 2, chunk);
+        memcpy(buf + 4, audio_pkt + 4 + conn->audio_pos, chunk);
+        if (bt_ds4_platform_send_acl(buf, 4 + chunk) < 0)
+            return;
+        if (conn->acl_in_flight++ == 0)
+            conn->acl_wait_ticks = 0;
+        conn->audio_pos += chunk;
+    }
+    conn->audio_len = 0;
+}
+
+static void spk_log_first(conn_t *conn, u16 result)
+{
+    if (!conn->spk_logged) {
+        conn->spk_logged = true;
+        dbglog(DL_SPK_AUDIO, conn - conns, conn->spk_rate, result);
+    }
+}
+
+/* Whether the next input samples (n of them) are all silence */
+static bool spk_silent(const conn_t *conn, u32 n)
+{
+    for (u32 i = 0; i < n && i < conn->spk_count; i++) {
+        s16 v = conn->spk_fifo[(conn->spk_rd + i) & (SPK_FIFO_SIZE - 1)];
+        if (v > SPK_SILENCE || v < -SPK_SILENCE)
+            return false;
+    }
+    return true;
+}
+
+/* Output report 0x17: the next 16 ms of sound, once there are enough samples
+ * for it (or the sound is over) */
+static void spk_try_send(conn_t *conn)
+{
+    u8 *frame = audio_pkt + 4, *rep = frame + 5;
+    u32 need;
+
+    if (!conn->hid_up)
+        return;
+    if (conn->audio_len) {
+        audio_continue(conn);
+        return;
+    }
+    if (!conn->spk_on || conn->audio_stuck)
+        return;
+    /* The link can't carry it: the samples are used up, nothing sent */
+    bool link_ok = (conn->pkt_type & PKT_MULTI_SLOT) && conn->link_mode != HCI_MODE_SNIFF;
+    need = ((conn->spk_phase + DS4_AUDIO_SAMPLES * conn->spk_step) >> 16) + 1;
+    /* A sound starts with half a report more, against the Wii's jitter */
+    if (!conn->spk_primed)
+        need += need / 2;
+    /* (A full FIFO goes too: at a high rate a report needs more than it holds) */
+    if (conn->spk_count < need && conn->spk_count < SPK_FIFO_SIZE) {
+        if (!conn->spk_count || conn->spk_idle <= SPK_FLUSH_TICKS)
+            return;
+    }
+    /* Silence (or no way to send it): its samples are used up, nothing sent */
+    if (!link_ok || spk_silent(conn, need)) {
+        if (!link_ok)
+            spk_log_first(conn, 3);
+        else if (conn->spk_skipped < 255)
+            conn->spk_skipped++;
+        for (int i = 0; i < DS4_AUDIO_FRAMES; i++)
+            spk_resample(conn, audio_pcm, SBC_FRAME_SAMPLES);
+        conn->spk_primed = conn->spk_count != 0;
+        return;
+    }
+    /* An output report waiting goes first (none can between its packets) */
+    if (conn->output_dirty)
+        try_send_output(conn);
+    /* (The next one goes while the last one's packets complete) */
+    if (audio_pkt_busy() || !acl_room(conn, 1) ||
+        bt_ds4_platform_free_msgs() <= AUDIO_SPARE_MSGS)
+        return;
+
+    wr16(frame, 1 + DS4_AUDIO_LEN);
+    wr16(frame + 2, conn->ch[CH_INTR].rcid);
+    frame[4] = HIDP_DATA_OUTPUT;
+    rep[0] = DS4_REPORT_AUDIO;
+    rep[1] = 0x40;
+    rep[2] = DS4_AUDIO_ON;
+    wr16(rep + 3, conn->spk_frame);
+    rep[5] = DS4_AUDIO_TARGET_SPEAKER;
+    for (int i = 0; i < DS4_AUDIO_FRAMES; i++) {
+        spk_resample(conn, audio_pcm, SBC_FRAME_SAMPLES);
+        sbc_enc_frame(&conn->sbc, audio_pcm, rep + 6 + i * SBC_FRAME_LEN);
+    }
+    memset(rep + 6 + DS4_AUDIO_FRAMES * SBC_FRAME_LEN, 0,
+           DS4_AUDIO_LEN - 4 - 6 - DS4_AUDIO_FRAMES * SBC_FRAME_LEN);
+    seal_report(frame + 4, 1 + DS4_AUDIO_LEN);
+    conn->spk_frame += DS4_AUDIO_FRAMES;
+    conn->spk_primed = conn->spk_count != 0;
+    conn->audio_len = AUDIO_FRAME_LEN;
+    conn->audio_pos = 0;
+    if (!conn->audio_done_logged && !conn->audio_pending) {
+        u16 frag = MIN2(acl_mtu, AUDIO_FRAG);
+        conn->audio_pending = conn->acl_in_flight + (AUDIO_FRAME_LEN + frag - 1) / frag;
+        conn->audio_wait_ticks = 0;
+    }
+    audio_owner = conn;
+    spk_log_first(conn, 0);
+    if (conn->spk_reports < 255)
+        conn->spk_reports++;
+    audio_continue(conn);
 }
 
 static void hid_start(conn_t *conn)
@@ -803,7 +1083,6 @@ static void hid_start(conn_t *conn)
 
     /* A dim white light bar until the game sets the player LEDs */
     conn->led[0] = conn->led[1] = conn->led[2] = 8;
-    conn->rumble = 0;
     conn->output_dirty = true;
     try_send_output(conn);
 
@@ -912,7 +1191,7 @@ static void hid_interrupt_data(conn_t *conn, const u8 *d, u16 len)
 {
     if (!conn->device_added || len < 2 || d[0] != HIDP_DATA_INPUT)
         return;
-    if (d[1] == DS4_REPORT_FULL && len >= 4 + 42)
+    if (d[1] >= DS4_REPORT_FULL && d[1] <= DS4_REPORT_FULL_LAST && len >= 4 + 42)
         parse_input(conn, d + 4, true);
     else if (d[1] == DS4_REPORT_BASIC && len >= 2 + 9)
         parse_input(conn, d + 2, false);
@@ -992,10 +1271,101 @@ static int bt_ds4_set_rumble(egc_input_device_t *device, bool rumble_on)
     conn_t *conn = conn_by_device(device);
     if (!conn)
         return -1;
-    conn->rumble = rumble_on ? 192 : 0;
+    if (rumble_on == conn->rumble_on)
+        return 0;
+    conn->rumble_on = rumble_on;
+    conn->rumble_pulse |= rumble_on;
     conn->output_dirty = true;
     try_send_output(conn);
     return 0;
+}
+
+static void spk_set(conn_t *conn, bool on)
+{
+    if (on == conn->spk_on)
+        return;
+    dbglog(DL_SPK, conn - conns, on, conn->spk_skipped << 8 | conn->spk_reports);
+    if (on)
+        dbglog(DL_ACL_SIZE, 1, acl_mtu, acl_buffers);
+    else {
+        static bool saved;
+        dbglog(DL_SPK_STATS, conn - conns, conn->spk_dropped, conn->spk_max_gap);
+        /* The first time it played for real: the log saved (once) */
+        if (!saved && conn->spk_reports >= 30) {
+            saved = true;
+            dbglog_save();
+        }
+    }
+    conn->spk_dropped = 0;
+    conn->spk_max_gap = 0;
+    conn->spk_reports = conn->spk_skipped = 0;
+    conn->spk_logged = conn->audio_done_logged = false;
+    conn->spk_measuring = false; /* (a measurement done is kept) */
+    conn->spk_on = on;
+    conn->spk_used |= on;
+    conn->spk_count = conn->spk_rd = 0;
+    conn->spk_phase = 0;
+    conn->spk_primed = false;
+    memset(&conn->sbc, 0, sizeof(conn->sbc));
+    conn->output_dirty = true;
+}
+
+void bt_ds4_speaker_enable(egc_input_device_t *device, bool on)
+{
+    conn_t *conn = conn_by_device(device);
+    if (conn) {
+        spk_set(conn, on);
+        try_send_output(conn);
+    }
+}
+
+void bt_ds4_speaker_data(egc_input_device_t *device, const s16 *samples, int n, u32 rate)
+{
+    conn_t *conn = conn_by_device(device);
+
+    if (!conn || !conn->spk_on || !rate)
+        return;
+    if (rate != conn->spk_reg_rate) {
+        conn->spk_reg_rate = conn->spk_rate = rate;
+        conn->spk_step = (MIN2(rate, DS4_AUDIO_RATE) << 16) / DS4_AUDIO_RATE;
+        conn->spk_measuring = conn->spk_measured = false;
+    }
+    /* Measured: the samples after the first ones, over SPK_MEASURE_TICKS. Near
+     * the register's rate or a power of 2 times it (as if the stack streamed at
+     * twice what the register says): that, exactly. */
+    if (!conn->spk_measured) {
+        if (!conn->spk_measuring) {
+            conn->spk_measuring = true;
+            conn->spk_meas_start = now_ticks;
+            conn->spk_meas_samples = 0;
+        } else {
+            u32 dt = now_ticks - conn->spk_meas_start;
+            conn->spk_meas_samples += n;
+            if (dt >= SPK_MEASURE_TICKS) {
+                u32 est = conn->spk_meas_samples * 200 / dt, use = est;
+                for (u32 m = rate / 2; m <= rate * 4; m *= 2)
+                    if (est * 5 >= m * 4 && est * 5 <= m * 6)
+                        use = m;
+                conn->spk_measured = true;
+                dbglog(DL_SPK_RATE, conn - conns, est, rate);
+                if (use && use != conn->spk_rate) {
+                    conn->spk_rate = use;
+                    conn->spk_step = (MIN2(use, DS4_AUDIO_RATE) << 16) / DS4_AUDIO_RATE;
+                }
+            }
+        }
+    }
+    /* (What doesn't fit is lost) */
+    for (int i = 0; i < n; i++) {
+        if (conn->spk_count == SPK_FIFO_SIZE) {
+            if (conn->spk_dropped < 0xFFFF)
+                conn->spk_dropped++;
+            continue;
+        }
+        conn->spk_fifo[(conn->spk_rd + conn->spk_count++) & (SPK_FIFO_SIZE - 1)] = samples[i];
+    }
+    conn->spk_idle = 0;
+    spk_try_send(conn);
 }
 
 /* Called when the fake Wiimote is released (egc_input_device_suspend) */
@@ -1005,7 +1375,8 @@ static int bt_ds4_suspend(egc_input_device_t *device)
     if (!conn)
         return -1;
     conn->led[0] = conn->led[1] = conn->led[2] = 0;
-    conn->rumble = 0;
+    conn->rumble_on = conn->rumble_pulse = false;
+    spk_set(conn, false);
     conn->output_dirty = true;
     try_send_output(conn);
     return 0;
@@ -1058,11 +1429,19 @@ bool bt_ds4_filter_stale_acl(u16 handle)
     return true;
 }
 
+/* The log is saved this long after the software stack disconnects a DS4 (the
+ * HOME menu's Disconnect, say): a diagnostic of what happened, the disconnection
+ * included, without the Share + Options combo */
+#define DISCONNECT_SAVE_TICKS (2 * 200)
+static u16 save_log_ticks;
+
 void bt_ds4_disconnect_device(egc_input_device_t *device)
 {
     conn_t *conn = conn_by_device(device);
-    if (conn && !conn->disconnecting)
+    if (conn && !conn->disconnecting) {
         queue_disconnect(conn, HCI_ERR_REMOTE_USER_TERMINATED);
+        save_log_ticks = DISCONNECT_SAVE_TICKS;
+    }
 }
 
 int bt_ds4_resume(egc_input_device_t *device)
@@ -1112,10 +1491,13 @@ int bt_ds4_num_listed(void)
     return num_listed;
 }
 
-int bt_ds4_reserve_acl_buffers(int num_acl_pkts)
+int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size)
 {
+    acl_mtu = max_acl_size;
+    dbglog(DL_ACL_SIZE, 0, max_acl_size, num_acl_pkts);
     /* Without DS4s the software stack keeps them all; never take more than half */
-    acl_buffers = num_listed ? MIN2(ACL_BUFFERS_WANTED, num_acl_pkts / 2) : 0;
+    /* (The stack keeps 4 at least: its Wii Remotes' little reports) */
+    acl_buffers = num_listed ? MIN2(ACL_BUFFERS_WANTED, MAX2(num_acl_pkts / 2, num_acl_pkts - 4)) : 0;
     return acl_buffers;
 }
 
@@ -1159,8 +1541,16 @@ static int filter_num_completed_packets(u8 *ev, int len)
         if (conn) {
             u16 done = rd16(e + 2);
             conn->acl_in_flight = done >= conn->acl_in_flight ? 0 : conn->acl_in_flight - done;
+            if (conn->audio_pending && done >= conn->audio_pending && !conn->audio_done_logged) {
+                conn->audio_done_logged = true;
+                dbglog(DL_SPK_DONE, conn - conns, conn->audio_wait_ticks, 0);
+            }
+            conn->audio_pending = done >= conn->audio_pending ? 0 : conn->audio_pending - done;
             conn->acl_wait_ticks = 0;
             try_send_output(conn);
+            /* (Any connection's: audio_pkt[] may be free now) */
+            for (int k = 0; k < BT_DS4_MAX_CONNECTIONS; k++)
+                spk_try_send(&conns[k]);
         } else {
             if (kept != i)
                 memcpy(p + 1 + 4 * kept, e, 4); /* moves forwards: no overlap */
@@ -1315,7 +1705,29 @@ int bt_ds4_filter_hci_event(u8 *ev, int len)
             wr16(cp, conn->handle);
             wr16(cp + 2, DS4_LINK_SUPERVISION_TIMEOUT);
             queue_hci_command(OP_WRITE_LINK_SUPERVISION_TIMEOUT, cp, sizeof(cp));
+            wr16(cp + 2, DS4_PACKET_TYPES);
+            queue_hci_command(OP_CHANGE_CON_PACKET_TYPE, cp, sizeof(cp));
         }
+        return 0;
+
+    case EV_CON_PKT_TYPE_CHANGED: /* status, handle, packet types */
+        if (plen < 5 || !(conn = conn_by_handle(rd16(p + 1) & 0x0fff)))
+            break;
+        if (p[0] == 0)
+            conn->pkt_type = rd16(p + 3);
+        dbglog(DL_LINK, conn - conns, 1 | p[0] << 8, rd16(p + 3));
+        return 0;
+    case EV_MAX_SLOT_CHANGE: /* handle, max slots */
+        if (plen < 3 || !(conn = conn_by_handle(rd16(p) & 0x0fff)))
+            break;
+        dbglog(DL_LINK, conn - conns, 2, p[2]);
+        return 0;
+    case EV_MODE_CHANGE: /* status, handle, mode, interval */
+        if (plen < 6 || !(conn = conn_by_handle(rd16(p + 1) & 0x0fff)))
+            break;
+        if (p[0] == 0)
+            conn->link_mode = p[3];
+        dbglog(DL_LINK, conn - conns, 3 | p[0] << 8, p[3] << 12 | (rd16(p + 4) & 0xfff));
         return 0;
 
     case EV_DISCON_COMPL: /* status, handle, reason */
@@ -1439,6 +1851,9 @@ bool bt_ds4_filter_acl_in(const u8 *acl, int len)
 
 void bt_ds4_tick(void)
 {
+    now_ticks++;
+    if (save_log_ticks && --save_log_ticks == 0)
+        dbglog_save();
     if (cmd_in_flight && ++cmd_in_flight_ticks > HCI_COMMAND_TIMEOUT) {
         LOG_DEBUG("BT DS4: HCI command 0x%04x timed out\n", cmd_in_flight);
         cmd_timed_out = cmd_in_flight;
@@ -1473,8 +1888,31 @@ void bt_ds4_tick(void)
             queue_disconnect(conn, HCI_ERR_REMOTE_USER_TERMINATED);
         }
         /* Don't stall forever if a completion was lost */
+        if (conn->audio_pending && conn->audio_wait_ticks < 255)
+            conn->audio_wait_ticks++;
+        if (conn->spk_on && conn->acl_wait_ticks > conn->spk_max_gap)
+            conn->spk_max_gap = MIN2(conn->acl_wait_ticks, 255);
+        /* No packet completed for this long while audio goes: stuck */
+        if ((conn->spk_on || conn->audio_len) && conn->acl_in_flight && !conn->audio_stuck &&
+            conn->acl_wait_ticks > AUDIO_STUCK_TICKS) {
+            static bool saved;
+            conn->audio_stuck = true;
+            /* The rest of a report not all sent is dropped (the DS4 drops the
+             * part it got when the next packet starts a new frame) */
+            conn->audio_len = 0;
+            log_bdaddr("audio stuck", conn->bdaddr);
+            dbglog(DL_SPK_STUCK, i, 0x100 | conn->acl_in_flight | (conn->audio_pos ? 0x200 : 0),
+                   bt_ds4_platform_free_msgs());
+            if (!saved) {
+                saved = true;
+                dbglog_save();
+            }
+        }
         if (conn->acl_in_flight && ++conn->acl_wait_ticks > ACL_COMPLETION_TIMEOUT)
-            conn->acl_in_flight = 0;
+            conn->acl_in_flight = conn->audio_pending = 0;
+        spk_try_send(conn); /* (the rest of an audio report first) */
         try_send_output(conn);
+        if (conn->spk_on && conn->spk_idle <= SPK_FLUSH_TICKS)
+            conn->spk_idle++;
     }
 }

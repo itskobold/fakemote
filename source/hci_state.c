@@ -5,6 +5,7 @@
 #include "fake_wiimote_mgr.h"
 #include "hci.h"
 #include "hci_state.h"
+#include "injmessage.h"
 #include "dbglog.h"
 #include "syscalls.h"
 #include "utils.h"
@@ -154,16 +155,12 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
     /* This one goes to the controller: ours wait until it completes */
     bt_ds4_note_host_hci_command(opcode);
 
+/* Commands whose parameters start with a connection handle: translated after
+ * the switch, from virtual to physical */
 #define TRANSLATE_CON_HANDLE(event, type)                                                          \
-    case event: {                                                                                  \
-        type *cp = (type *)payload;                                                                \
-        virt = le16toh(cp->con_handle);                                                            \
-        success = hci_virt_con_handle_get_phys(virt, &phys);                                       \
-        assert(success);                                                                           \
-        cp->con_handle = htole16(phys);                                                            \
-        os_sync_after_write(&cp->con_handle, sizeof(cp->con_handle));                              \
-        break;                                                                                     \
-    }
+    _Static_assert(offsetof(type, con_handle) == 0, #type);                                        \
+    case event:                                                                                    \
+        goto translate;
 
     switch (opcode) {
     case HCI_CMD_CREATE_CON:
@@ -249,6 +246,25 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
         TRANSLATE_CON_HANDLE(HCI_CMD_READ_CLOCK, hci_read_clock_cp)
     }
 #undef TRANSLATE_CON_HANDLE
+    return;
+
+translate: {
+    hci_discon_cp *cp = payload; /* (any of them: the handle is first) */
+    virt = le16toh(cp->con_handle);
+    success = hci_virt_con_handle_get_phys(virt, &phys);
+    if (!success) {
+        /* No real connection (a fake Wiimote's command not handled above, say):
+         * refused here, as the controller would, rather than sent on with a
+         * handle that is no connection's, or another's */
+        dbglog(DL_HOST_CMD_NO_HANDLE, 0, opcode, virt);
+        bt_ds4_note_host_hci_command(0);
+        inject_hci_event_command_status_error(opcode, 0x02 /* Unknown Connection ID */);
+        *fwd_to_usb = false;
+        return;
+    }
+    cp->con_handle = htole16(phys);
+    os_sync_after_write(&cp->con_handle, sizeof(cp->con_handle));
+}
 }
 
 void hci_state_handle_hci_event_from_controller(void *data, u32 length)
@@ -340,7 +356,7 @@ void hci_state_handle_hci_event_from_controller(void *data, u32 length)
              * too: the stack mustn't count on those */
             if (rp->status == 0) {
                 u16 num = le16toh(rp->num_acl_pkts);
-                int kept = bt_ds4_reserve_acl_buffers(num);
+                int kept = bt_ds4_reserve_acl_buffers(num, le16toh(rp->max_acl_size));
                 dbglog(DL_ACL_RESERVED, 0, num - kept, kept);
                 if (kept) {
                     rp->num_acl_pkts = htole16(num - kept);

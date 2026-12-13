@@ -49,6 +49,7 @@ add_executable(fakemote
     source/wiimote_crypto.c
     source/conf.c
     source/bt_ds4.c
+    source/sbc_enc.c
 )
 
 target_include_directories(fakemote PRIVATE

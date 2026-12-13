@@ -46,10 +46,10 @@ int bt_ds4_filter_hci_event(u8 *event, int len);
  * and must not be delivered to the software stack. */
 bool bt_ds4_filter_acl_in(const u8 *acl, int len);
 
-/* The controller has num_acl_pkts ACL buffers (Read_Buffer_Size): the software
- * stack must not count on the ones our packets use. Returns how many to keep
- * from it (0 if no DS4 is listed). */
-int bt_ds4_reserve_acl_buffers(int num_acl_pkts);
+/* The controller has num_acl_pkts ACL buffers of max_acl_size bytes
+ * (Read_Buffer_Size): the software stack must not count on the ones our packets
+ * use. Returns how many to keep from it (0 if no DS4 is listed). */
+int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size);
 
 /* True while one of our own HCI commands is in flight: the software stack's next
  * command must be held back until bt_ds4_platform_release_held_commands() */
@@ -75,10 +75,17 @@ bool bt_ds4_is_stale_handle(u16 handle);
 void bt_ds4_disconnect_device(egc_input_device_t *device);
 /* For input_device.c: resume a suspended Bluetooth DS4 */
 int bt_ds4_resume(egc_input_device_t *device);
+/* For input_device.c: the fake Wiimote's speaker is on (and not muted) or off */
+void bt_ds4_speaker_enable(egc_input_device_t *device, bool on);
+/* For input_device.c: the speaker's next samples, at rate Hz, for the DS4's
+ * speaker (as 32 kHz SBC audio) */
+void bt_ds4_speaker_data(egc_input_device_t *device, const s16 *samples, int n, u32 rate);
 
 /* Provided by main.c (or the host test) */
 int bt_ds4_platform_send_hci_command(const void *data, u16 len);
 int bt_ds4_platform_send_acl(const void *data, u16 len);
+/* How many more HCI commands or ACL packets can be sent before one completes */
+int bt_ds4_platform_free_msgs(void);
 void bt_ds4_platform_release_held_commands(void);
 /* Whether the software stack has page scan on (it may be kept on for us) */
 bool bt_ds4_platform_host_page_scan(void);

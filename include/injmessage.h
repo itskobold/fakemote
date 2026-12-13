@@ -13,11 +13,15 @@ typedef struct {
 #define INJMESSAGE_HEAP_SIZE (4 * 1024)
 /* mem: INJMESSAGE_HEAP_SIZE bytes, 32-byte aligned */
 int injmessage_init_heap(void *mem);
+/* A message with a copy of data (an HCI event from the controller, say), to
+ * inject: NULL if the heap is full */
+void *injmessage_copy(const void *data, u16 size);
 void injmessage_free(void *msg);
 bool is_message_injected(const void *msg);
 
 /* HCI event injection helpers */
 int inject_hci_event_command_status(u16 opcode);
+int inject_hci_event_command_status_error(u16 opcode, u8 status);
 int inject_hci_event_command_compl(u16 opcode, const void *payload, u32 payload_size);
 int inject_hci_event_con_req(const bdaddr_t *bdaddr, u8 uclass0, u8 uclass1, u8 uclass2,
                              u8 link_type);

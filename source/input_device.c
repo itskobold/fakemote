@@ -463,6 +463,18 @@ int input_device_set_rumble(input_device_t *input_device, bool rumble_on)
                                        rumble_on ? EGC_RUMBLE_MAX : EGC_RUMBLE_OFF);
 }
 
+void input_device_set_speaker(input_device_t *input_device, bool on)
+{
+    if (input_device->device->connection == EGC_CONNECTION_BT)
+        bt_ds4_speaker_enable(input_device->device, on);
+}
+
+void input_device_speaker_data(input_device_t *input_device, const s16 *samples, int n, u32 rate)
+{
+    if (input_device->device->connection == EGC_CONNECTION_BT)
+        bt_ds4_speaker_data(input_device->device, samples, n, rate);
+}
+
 bool input_device_report_input(input_device_t *input_device)
 {
     const egc_input_state_t *input = &input_device->device->state;

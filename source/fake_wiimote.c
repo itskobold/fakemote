@@ -103,7 +103,7 @@ static int wiimote_send_input_report_status(const fake_wiimote_t *wiimote)
     status.buttons = wiimote->buttons;
     status.leds = wiimote->status.leds;
     status.ir = wiimote->status.ir;
-    status.speaker = 0;
+    status.speaker = wiimote->status.speaker;
     status.extension = wiimote->cur_extension != WIIMOTE_EXT_NONE;
     status.battery_low = 0;
     status.battery = 0xFF;
@@ -271,6 +271,9 @@ void fake_wiimote_init_state(fake_wiimote_t *wiimote, input_device_t *input_devi
     wiimote->acc_y = ACCEL_ZERO_G;
     wiimote->acc_z = ACCEL_ONE_G;
     wiimote->rumble_on = false;
+    memset(wiimote->speaker_regs, 0, sizeof(wiimote->speaker_regs));
+    wiimote->speaker_muted = false;
+    wiimote->speaker_playing = false;
     memset(&wiimote->ir_regs, 0, sizeof(wiimote->ir_regs));
     wiimote->ir_valid_dots = 0;
     wiimote->cur_extension = WIIMOTE_EXT_NONE;
@@ -481,6 +484,90 @@ static inline bool ir_camera_write_data(fake_wiimote_t *wiimote, const void *src
     return true;
 }
 
+/* Speaker */
+
+static void speaker_reset_decoder(fake_wiimote_t *wiimote)
+{
+    wiimote->adpcm_predictor = 0;
+    wiimote->adpcm_step = 127;
+}
+
+/* Tell the input device when the speaker starts or stops playing */
+static void speaker_update(fake_wiimote_t *wiimote)
+{
+    bool playing = wiimote->status.speaker && !wiimote->speaker_muted;
+
+    if (playing != wiimote->speaker_playing && wiimote->input_device) {
+        wiimote->speaker_playing = playing;
+        input_device_set_speaker(wiimote->input_device, playing);
+    }
+}
+
+static void speaker_log(const fake_wiimote_t *wiimote)
+{
+    dbglog(DL_FAKE_SPEAKER, wiimote->bdaddr.b[5] - 0xD0,
+           wiimote->status.speaker | (wiimote->speaker_muted << 1),
+           wiimote->speaker_regs[SPEAKER_REG_FORMAT] << 8 | wiimote->speaker_regs[SPEAKER_REG_VOLUME]);
+}
+
+static bool speaker_access(fake_wiimote_t *wiimote, void *dst, const void *src, u16 address,
+                           u16 size)
+{
+    if (address + size > sizeof(wiimote->speaker_regs))
+        return false;
+    if (dst) {
+        memcpy(dst, wiimote->speaker_regs + address, size);
+        return true;
+    }
+    memcpy(wiimote->speaker_regs + address, src, size);
+    /* Starting to play (after its configuration) */
+    if (address <= SPEAKER_REG_PLAY && address + size > SPEAKER_REG_PLAY)
+        speaker_reset_decoder(wiimote);
+    return true;
+}
+
+static s32 clamp_s16(s32 v)
+{
+    return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+}
+
+/* Report 0x18: up to 20 bytes of samples, 4-bit Yamaha ADPCM (decoded as
+ * Dolphin and FFmpeg do) or 8-bit PCM, at the configured rate and volume */
+static void speaker_data(fake_wiimote_t *wiimote, const u8 *data, u16 size)
+{
+    static const u16 adpcm_scale[8] = { 230, 230, 230, 230, 307, 409, 512, 614 };
+    s16 samples[2 * SPEAKER_DATA_MAX];
+    const u8 *regs = wiimote->speaker_regs;
+    u32 divider = regs[SPEAKER_REG_RATE] | (regs[SPEAKER_REG_RATE + 1] << 8);
+    s32 volume = regs[SPEAKER_REG_VOLUME];
+    bool pcm = regs[SPEAKER_REG_FORMAT] == SPEAKER_FORMAT_PCM;
+    int len = MIN2(data[0] >> 3, MIN2(SPEAKER_DATA_MAX, size - 1)), n = 0;
+
+    if (!wiimote->speaker_playing || !divider)
+        return;
+    for (int i = 0; i < len; i++) {
+        u8 b = data[1 + i];
+        if (pcm) {
+            /* (As a fraction of SPEAKER_PCM_MAX_VOLUME, of 256 times the sample) */
+            samples[n++] = (s8)b * volume;
+            continue;
+        }
+        for (int k = 0; k < 2; k++) {
+            u8 nibble = k ? b & 0xF : b >> 4;
+            s32 diff = 2 * (nibble & 7) + 1;
+            s32 step = wiimote->adpcm_step;
+            wiimote->adpcm_predictor =
+                clamp_s16(wiimote->adpcm_predictor + (step * (nibble & 8 ? -diff : diff)) / 8);
+            step = (step * adpcm_scale[nibble & 7]) >> 8;
+            wiimote->adpcm_step = step < 127 ? 127 : step > 24576 ? 24576 : step;
+            /* (As a fraction of SPEAKER_ADPCM_MAX_VOLUME) */
+            samples[n++] = clamp_s16((wiimote->adpcm_predictor * volume) >> 7);
+        }
+    }
+    input_device_speaker_data(wiimote->input_device, samples, n,
+                              (pcm ? SPEAKER_PCM_DIVIDEND : SPEAKER_ADPCM_DIVIDEND) / divider);
+}
+
 static bool extension_read_data(fake_wiimote_t *wiimote, void *dst, u16 address, u16 size)
 {
     if (address + size > sizeof(wiimote->extension_regs))
@@ -547,6 +634,9 @@ static bool fake_wiimote_process_read_request(fake_wiimote_t *wiimote)
         } else if (wiimote->read_request.slave_address == CAMERA_I2C_ADDR) {
             if (!ir_camera_read_data(wiimote, reply.data, address, read_size))
                 error = ERROR_CODE_NACK;
+        } else if (wiimote->read_request.slave_address == SPEAKER_I2C_ADDR) {
+            if (!speaker_access(wiimote, reply.data, NULL, address, read_size))
+                error = ERROR_CODE_NACK;
         }
         break;
     default:
@@ -600,6 +690,9 @@ static void fake_wiimote_process_write_request(fake_wiimote_t *wiimote,
                 error = ERROR_CODE_NACK;
         } else if (write->slave_address == CAMERA_I2C_ADDR) {
             if (!ir_camera_write_data(wiimote, write->data, write->address, write->size))
+                error = ERROR_CODE_NACK;
+        } else if (write->slave_address == SPEAKER_I2C_ADDR) {
+            if (!speaker_access(wiimote, NULL, write->data, write->address, write->size))
                 error = ERROR_CODE_NACK;
         }
         break;
@@ -1036,6 +1129,11 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
     }
     case OUTPUT_REPORT_ID_SPEAKER_ENABLE: {
         struct wiimote_output_report_enable_feature_t *feature = (void *)&data[1];
+        if (feature->enable && !wiimote->status.speaker)
+            speaker_reset_decoder(wiimote);
+        wiimote->status.speaker = feature->enable;
+        speaker_log(wiimote);
+        speaker_update(wiimote);
         if (feature->ack)
             wiimote_send_ack(wiimote, OUTPUT_REPORT_ID_SPEAKER_ENABLE, ERROR_CODE_SUCCESS);
         break;
@@ -1075,11 +1173,13 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
         break;
     }
     case OUTPUT_REPORT_ID_SPEAKER_DATA:
-        /* TODO */
+        speaker_data(wiimote, &data[1], size - 1);
         break;
     case OUTPUT_REPORT_ID_SPEAKER_MUTE: {
         struct wiimote_output_report_enable_feature_t *feature = (void *)&data[1];
-        /* TODO */
+        wiimote->speaker_muted = feature->enable;
+        speaker_log(wiimote);
+        speaker_update(wiimote);
         if (feature->ack)
             wiimote_send_ack(wiimote, OUTPUT_REPORT_ID_SPEAKER_MUTE, ERROR_CODE_SUCCESS);
         break;

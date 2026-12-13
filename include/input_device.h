@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 
+#include "types.h"
+
 typedef struct fake_wiimote_t fake_wiimote_t;
 typedef struct input_device_t input_device_t;
 typedef struct egc_input_device_t egc_input_device_t;
@@ -41,6 +43,10 @@ int input_device_resume(input_device_t *input_device);
 int input_device_suspend(input_device_t *input_device);
 int input_device_set_leds(input_device_t *input_device, int leds);
 int input_device_set_rumble(input_device_t *input_device, bool rumble_on);
+/* The fake Wiimote's speaker, for the controllers that have one (the Bluetooth
+ * DS4): on or off, and its samples at rate Hz */
+void input_device_set_speaker(input_device_t *input_device, bool on);
+void input_device_speaker_data(input_device_t *input_device, const s16 *samples, int n, u32 rate);
 bool input_device_report_input(input_device_t *input_device);
 
 #endif
