@@ -2,6 +2,10 @@
 
 /* 5 s of 5 ms ticks: the default Connection Accept Timeout */
 #define CONREQ_TIMEOUT (5 * 200)
+/* From the stack's accept to open HID channels: it takes well under a second */
+#define LINK_TIMEOUT (10 * 200)
+/* How long a fake Wiimote stays discoverable, as a Wii Remote after 1 + 2 */
+#define DISCOVERABLE_TIMEOUT (20 * 200)
 
 #include "button_map.h"
 #include "fake_wiimote.h"
@@ -250,6 +254,8 @@ static inline void fake_wiimote_reset_extension_state(fake_wiimote_t *wiimote)
 void fake_wiimote_init_state(fake_wiimote_t *wiimote, input_device_t *input_device)
 {
     wiimote->baseband_state = BASEBAND_STATE_REQUEST_CONNECTION;
+    wiimote->host_initiated = false;
+    wiimote->setup_ticks = 0;
     wiimote->acl_state = L2CAP_CHANNEL_STATE_INACTIVE;
     wiimote->psm_sdp_chn.valid = false;
     wiimote->psm_hid_cntl_chn.valid = false;
@@ -267,9 +273,10 @@ void fake_wiimote_init_state(fake_wiimote_t *wiimote, input_device_t *input_devi
     wiimote->rumble_on = false;
     memset(&wiimote->ir_regs, 0, sizeof(wiimote->ir_regs));
     wiimote->ir_valid_dots = 0;
-    fake_wiimote_reset_extension_state(wiimote);
     wiimote->cur_extension = WIIMOTE_EXT_NONE;
     wiimote->new_extension = WIIMOTE_EXT_NONE;
+    /* (After cur_extension: not the previous connection's extension) */
+    fake_wiimote_reset_extension_state(wiimote);
     eeprom_init(&wiimote->eeprom);
     wiimote->read_request.size = 0;
     wiimote->reporting_mode = INPUT_REPORT_ID_BTN;
@@ -282,7 +289,6 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
 
     /* Connection accepted to our fake wiimote */
     LOG_DEBUG("Connection accepted to a Fake Wiimote!\n");
-    dbglog(DL_FAKE_ACCEPT, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
 
     /* The Accept_Connection_Request command will cause the Command Status
        event to be sent from the Host Controller when the Host Controller
@@ -292,7 +298,9 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
 
     wiimote->baseband_state = BASEBAND_STATE_COMPLETE;
     wiimote->hci_con_handle = hci_con_handle_virt_alloc();
+    wiimote->setup_ticks = 0;
     LOG_DEBUG("Fake Wiimote got HCI con_handle: 0x%x\n", wiimote->hci_con_handle);
+    dbglog(DL_FAKE_ACCEPT, wiimote->bdaddr.b[5] - 0xD0, wiimote->hci_con_handle, 0);
 
     /* We can start the ACL (L2CAP) linking now */
     wiimote->acl_state = ACL_STATE_LINKING;
@@ -314,6 +322,20 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
 void fake_wiimote_release_input_device(fake_wiimote_t *wiimote)
 {
     wiimote->input_device = NULL;
+}
+
+void fake_wiimote_handle_hci_cmd_create_con(fake_wiimote_t *wiimote)
+{
+    /* As a controller does: Command Status, then Connection Complete. The
+     * stack opens the channels (SDP, then HID control and interrupt). */
+    inject_hci_event_command_status(HCI_CMD_CREATE_CON);
+    wiimote->baseband_state = BASEBAND_STATE_COMPLETE;
+    wiimote->hci_con_handle = hci_con_handle_virt_alloc();
+    wiimote->host_initiated = true;
+    wiimote->acl_state = ACL_STATE_LINKING;
+    wiimote->setup_ticks = 0;
+    dbglog(DL_FAKE_HOST_CON, wiimote->bdaddr.b[5] - 0xD0, wiimote->hci_con_handle, 0);
+    inject_hci_event_con_compl(&wiimote->bdaddr, wiimote->hci_con_handle, 0);
 }
 
 int fake_wiimote_disconnect(fake_wiimote_t *wiimote)
@@ -699,7 +721,7 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
             /* After a connection request is visible to the controller switch to inactive */
             if (ret == IOS_OK) {
                 wiimote->baseband_state = BASEBAND_STATE_INACTIVE;
-                wiimote->conreq_ticks = 0;
+                wiimote->setup_ticks = 0;
                 dbglog(DL_FAKE_CONREQ, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
             }
         }
@@ -708,19 +730,42 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
          * (one that wasn't ready for it, say), and the input device would stay
          * stuck with this fake Wiimote. Time out as a real controller would
          * ("Connection Accept Timeout Exceeded"), and the manager tries again. */
-        if (++wiimote->conreq_ticks > CONREQ_TIMEOUT) {
+        if (++wiimote->setup_ticks > CONREQ_TIMEOUT) {
             dbglog(DL_FAKE_TIMEOUT, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
             inject_hci_event_con_compl(&wiimote->bdaddr, 0, 0x10);
             fake_wiimote_disconnect(wiimote);
         }
+    } else if (wiimote->baseband_state == BASEBAND_STATE_DISCOVERABLE) {
+        /* Not found, or not connected to: no longer discoverable */
+        if (++wiimote->setup_ticks > DISCOVERABLE_TIMEOUT) {
+            dbglog(DL_FAKE_TIMEOUT, wiimote->bdaddr.b[5] - 0xD0, 1, 0);
+            fake_wiimote_disconnect(wiimote);
+        }
     } else if (wiimote->baseband_state == BASEBAND_STATE_COMPLETE) {
+        /* The stack may query its services (SDP) whenever it likes */
+        check_send_config_for_new_channel(wiimote->hci_con_handle, &wiimote->psm_sdp_chn);
+
         /* "If the connection originated from the device (Wiimote) it will create
-         * HID control and interrupt channels (in that order)." */
+         * HID control and interrupt channels (in that order)." If it originated
+         * from the host, the host does. */
         if (wiimote->acl_state == ACL_STATE_LINKING) {
-            bool hid_cntl_chn_complete = l2cap_channel_is_complete(&wiimote->psm_hid_cntl_chn);
+            bool hid_cntl_chn_complete;
+
+            /* The stack accepted the connection but never opened the HID
+             * channels: without a timeout the input device would stay stuck
+             * with this fake Wiimote (a Bluetooth DS4 lit, doing nothing).
+             * Disconnect, and the manager tries again. */
+            if (++wiimote->setup_ticks > LINK_TIMEOUT) {
+                dbglog(DL_FAKE_LINK_TO, wiimote->bdaddr.b[5] - 0xD0, 0, 0);
+                fake_wiimote_disconnect(wiimote);
+                return;
+            }
+            hid_cntl_chn_complete = l2cap_channel_is_complete(&wiimote->psm_hid_cntl_chn);
 
             /* If-else-if cascade to avoid sending too many packets on the same "tick" */
             if (!wiimote->psm_hid_cntl_chn.valid) {
+                if (wiimote->host_initiated)
+                    return;
                 u16 local_cid = generate_l2cap_channel_id();
                 ret = inject_l2cap_connect_req(wiimote->hci_con_handle, L2CAP_PSM_HID_CNTL,
                                                local_cid);
@@ -728,6 +773,8 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
                 l2cap_channel_info_setup(&wiimote->psm_hid_cntl_chn, L2CAP_PSM_HID_CNTL, local_cid);
                 LOG_DEBUG("Generated local CID for HID CNTL: 0x%x\n", local_cid);
             } else if (hid_cntl_chn_complete && !wiimote->psm_hid_intr_chn.valid) {
+                if (wiimote->host_initiated)
+                    goto send_config;
                 u16 local_cid = generate_l2cap_channel_id();
                 ret = inject_l2cap_connect_req(wiimote->hci_con_handle, L2CAP_PSM_HID_INTR,
                                                local_cid);
@@ -742,6 +789,7 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
                 input_device_resume(wiimote->input_device);
                 return;
             }
+        send_config:
             /* Send configuration for any newly connected channels. */
             check_send_config_for_new_channel(wiimote->hci_con_handle, &wiimote->psm_hid_cntl_chn);
             check_send_config_for_new_channel(wiimote->hci_con_handle, &wiimote->psm_hid_intr_chn);
@@ -824,10 +872,33 @@ static void handle_l2cap_signal_channel(fake_wiimote_t *wiimote, u8 code, u8 ide
         const l2cap_con_req_cp *req = payload;
         u16 psm = le16toh(req->psm);
         u16 scid = le16toh(req->scid);
-        UNUSED(psm);
-        UNUSED(scid);
+        u16 result = L2CAP_SUCCESS;
         LOG_DEBUG("  L2CAP_CONNECT_REQ: psm: 0x%x, scid: 0x%x\n", psm, scid);
-        /* TODO */
+
+        /* The host opens a channel (it connected to us) */
+        if (psm == L2CAP_PSM_SDP)
+            info = &wiimote->psm_sdp_chn;
+        else if (psm == L2CAP_PSM_HID_CNTL)
+            info = &wiimote->psm_hid_cntl_chn;
+        else if (psm == L2CAP_PSM_HID_INTR)
+            info = &wiimote->psm_hid_intr_chn;
+        else
+            info = NULL;
+
+        if (!info) {
+            result = L2CAP_PSM_NOT_SUPPORTED;
+        } else if (info->valid) {
+            /* A real Wii Remote refuses a second channel with the same PSM */
+            result = L2CAP_NO_RESOURCES;
+            info = NULL;
+        } else {
+            l2cap_channel_info_setup(info, psm, generate_l2cap_channel_id());
+            info->remote_cid = scid;
+        }
+        dbglog(DL_FAKE_L2CAP_IN, wiimote->bdaddr.b[5] - 0xD0, psm, result);
+        /* Our Configuration Request follows, from the tick */
+        inject_l2cap_connect_rsp(wiimote->hci_con_handle, ident, info ? info->local_cid : 0, scid,
+                                 result);
         break;
     }
     case L2CAP_CONNECT_RSP: {
@@ -890,8 +961,8 @@ static void handle_l2cap_signal_channel(fake_wiimote_t *wiimote, u8 code, u8 ide
         LOG_DEBUG("  L2CAP_DISCONNECT_REQ: dcid: 0x%x, scid: 0x%x\n", dcid, scid);
 
         info = get_channel_info(wiimote, dcid);
-        assert(info);
-        info->valid = false;
+        if (info)
+            info->valid = false;
 
         /* Send disconnect response */
         inject_l2cap_disconnect_rsp(wiimote->hci_con_handle, ident, dcid, scid);
@@ -923,7 +994,8 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
 {
     LOG_DEBUG("handle_hid_intr_data_output: size: 0x%" PRIx16 "\n", size);
 
-    if (size == 0)
+    /* Every output report has its ID and at least one byte (with the rumble bit) */
+    if (size < 2)
         return;
 
     /* Setting the LSB (bit 0) of the first byte of any output report
@@ -1000,6 +1072,7 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
         /* Send first "read-data reply". If more data needs to be sent,
          * it will happen on the next "tick()" */
         fake_wiimote_process_read_request(wiimote);
+        break;
     }
     case OUTPUT_REPORT_ID_SPEAKER_DATA:
         /* TODO */
@@ -1022,6 +1095,115 @@ static void handle_hid_intr_data_output(fake_wiimote_t *wiimote, const u8 *data,
         assert(0);
         break;
     }
+}
+
+/* SDP: what a Wii Remote answers when the host looks for its HID service.
+ * The service record of a real Wii Remote, in the pieces the Wii's stack asks
+ * for (by continuation offset), as captured by the Dolphin Emulator Project
+ * (Source/Core/Core/IOS/USB/Bluetooth/WiimoteHIDAttr.cpp, GPL-2.0-or-later).
+ * Each piece: parameter length, attribute list byte count, attributes,
+ * continuation state (the offset of the next piece, or 0 for the last). */
+static const u8 sdp_record_0[] = {
+    0x00, 0x7b, 0x00, 0x76, 0x36, 0x01, 0xcc, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x00, 0x09,
+    0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00, 0x04, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01,
+    0x00, 0x09, 0x00, 0x11, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10,
+    0x02, 0x09, 0x00, 0x06, 0x35, 0x09, 0x09, 0x65, 0x6e, 0x09, 0x00, 0x6a, 0x09, 0x01, 0x00, 0x09,
+    0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x24, 0x09, 0x01, 0x00, 0x09, 0x00, 0x0d, 0x35,
+    0x0f, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x13, 0x35, 0x03, 0x19, 0x00, 0x11,
+    0x09, 0x01, 0x00, 0x25, 0x13, 0x4e, 0x69, 0x6e, 0x74, 0x65, 0x6e, 0x64, 0x6f, 0x20, 0x52, 0x56,
+    0x4c, 0x2d, 0x43, 0x4e, 0x54, 0x2d, 0x30, 0x31, 0x09, 0x01, 0x02, 0x00, 0x76,
+};
+static const u8 sdp_record_76[] = {
+    0x00, 0x7b, 0x00, 0x76, 0x01, 0x25, 0x13, 0x4e, 0x69, 0x6e, 0x74, 0x65, 0x6e, 0x64, 0x6f, 0x20,
+    0x52, 0x56, 0x4c, 0x2d, 0x43, 0x4e, 0x54, 0x2d, 0x30, 0x31, 0x09, 0x01, 0x02, 0x25, 0x08, 0x4e,
+    0x69, 0x6e, 0x74, 0x65, 0x6e, 0x64, 0x6f, 0x09, 0x02, 0x00, 0x09, 0x01, 0x00, 0x09, 0x02, 0x01,
+    0x09, 0x01, 0x11, 0x09, 0x02, 0x02, 0x08, 0x04, 0x09, 0x02, 0x03, 0x08, 0x33, 0x09, 0x02, 0x04,
+    0x28, 0x00, 0x09, 0x02, 0x05, 0x28, 0x01, 0x09, 0x02, 0x06, 0x35, 0xdf, 0x35, 0xdd, 0x08, 0x22,
+    0x25, 0xd9, 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x10, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75,
+    0x08, 0x95, 0x01, 0x06, 0x00, 0xff, 0x09, 0x01, 0x91, 0x00, 0x85, 0x11, 0x95, 0x01, 0x09, 0x01,
+    0x91, 0x00, 0x85, 0x12, 0x95, 0x02, 0x09, 0x01, 0x91, 0x00, 0x02, 0x00, 0xec,
+};
+static const u8 sdp_record_ec[] = {
+    0x00, 0x7b, 0x00, 0x76, 0x85, 0x13, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00, 0x85, 0x14, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x15, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00, 0x85, 0x16, 0x95, 0x15,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x17, 0x95, 0x06, 0x09, 0x01, 0x91, 0x00, 0x85, 0x18, 0x95, 0x15,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x19, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00, 0x85, 0x1a, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x20, 0x95, 0x06, 0x09, 0x01, 0x81, 0x00, 0x85, 0x21, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x22, 0x95, 0x04, 0x09, 0x01, 0x81, 0x00, 0x85, 0x30, 0x95, 0x02,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x31, 0x95, 0x05, 0x09, 0x01, 0x81, 0x00, 0x85, 0x32, 0x95, 0x0a,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x33, 0x95, 0x11, 0x09, 0x01, 0x02, 0x01, 0x62,
+};
+static const u8 sdp_record_162[] = {
+    0x00, 0x70, 0x00, 0x6d, 0x81, 0x00, 0x85, 0x34, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85,
+    0x35, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x36, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x37, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x3d, 0x95, 0x15, 0x09, 0x01, 0x81,
+    0x00, 0x85, 0x3e, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x3f, 0x95, 0x15, 0x09, 0x01,
+    0x81, 0x00, 0xc0, 0x09, 0x02, 0x07, 0x35, 0x08, 0x35, 0x06, 0x09, 0x04, 0x09, 0x09, 0x01,
+    0x00, 0x09, 0x02, 0x08, 0x28, 0x00, 0x09, 0x02, 0x09, 0x28, 0x01, 0x09, 0x02, 0x0a, 0x28,
+    0x01, 0x09, 0x02, 0x0b, 0x09, 0x01, 0x00, 0x09, 0x02, 0x0c, 0x09, 0x0c, 0x80, 0x09, 0x02,
+    0x0d, 0x28, 0x00, 0x09, 0x02, 0x0e, 0x28, 0x00, 0x00,
+};
+/* Service Search Response: one record, handle 0x00010000, no continuation */
+static const u8 sdp_search_rsp[] = { 0x00, 0x09, 0x00, 0x01, 0x00, 0x01,
+                                     0x00, 0x01, 0x00, 0x00, 0x00 };
+
+#define SDP_SERVICE_SEARCH_REQ 0x02
+#define SDP_SERVICE_ATTR_REQ   0x04
+
+static void handle_sdp(fake_wiimote_t *wiimote, const l2cap_channel_info_t *info, const u8 *req,
+                       u16 len)
+{
+    u8 rsp[3 + sizeof(sdp_record_0)];
+    const u8 *piece;
+    u16 size, cont = 0;
+
+    if (len < 5)
+        return;
+
+    if (req[0] == SDP_SERVICE_SEARCH_REQ) {
+        piece = sdp_search_rsp;
+        size = sizeof(sdp_search_rsp);
+    } else if (req[0] == SDP_SERVICE_ATTR_REQ) {
+        /* PDU, transaction, parameter length, record handle (4), maximum byte
+         * count (2), attribute ID list (a sequence: 0x35, length, IDs), then
+         * the continuation state: 0, or 2 and the offset to go on from */
+        u16 at = 11;
+        if (len < at + 2)
+            return;
+        at += 2 + req[at + 1];
+        if (at < len && req[at] == 2 && at + 2 < len)
+            cont = req[at + 1] << 8 | req[at + 2];
+        switch (cont) {
+        case 0x000:
+            piece = sdp_record_0;
+            size = sizeof(sdp_record_0);
+            break;
+        case 0x076:
+            piece = sdp_record_76;
+            size = sizeof(sdp_record_76);
+            break;
+        case 0x0ec:
+            piece = sdp_record_ec;
+            size = sizeof(sdp_record_ec);
+            break;
+        case 0x162:
+            piece = sdp_record_162;
+            size = sizeof(sdp_record_162);
+            break;
+        default:
+            return;
+        }
+    } else {
+        return;
+    }
+
+    dbglog(DL_FAKE_SDP, wiimote->bdaddr.b[5] - 0xD0, req[0], cont);
+    /* The response's PDU ID follows the request's; same transaction ID */
+    rsp[0] = req[0] + 1;
+    rsp[1] = req[1];
+    rsp[2] = req[2];
+    memcpy(&rsp[3], piece, size);
+    inject_l2cap_packet(wiimote->hci_con_handle, info->remote_cid, rsp, 3 + size);
 }
 
 void fake_wiimote_handle_acl_data_out_request_from_host(fake_wiimote_t *wiimote,
@@ -1049,8 +1231,7 @@ void fake_wiimote_handle_acl_data_out_request_from_host(fake_wiimote_t *wiimote,
         if (info) {
             switch (info->psm) {
             case L2CAP_PSM_SDP:
-                /* TODO */
-                LOG_DEBUG("  PSM HID SDP\n");
+                handle_sdp(wiimote, info, payload, length);
                 break;
             case L2CAP_PSM_HID_CNTL:
                 /* TODO */

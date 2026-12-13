@@ -151,12 +151,29 @@ static int oh1_bt_fd = -1;
 static ipcmessage *held_commands[MAX_HELD_COMMANDS];
 static int num_held_commands;
 
+/* ACL data on a connection handle nobody knows yet. Its Connection Complete
+ * event comes first from the controller, but on another USB endpoint: it can be
+ * read after the data (when the stack's event read wasn't pending). The data is
+ * held (in the bulk in hand down message, so no other ACL read is handed down
+ * meanwhile) until the handle is known, or for this long, after which it is a
+ * connection from before this IOS (bt_ds4_filter_stale_acl()). */
+#define UNKNOWN_ACL_WAIT 40 /* 200 ms */
+static bool held_acl;
+static u16 held_acl_len;
+static u16 held_acl_ticks;
+
 /* When we consume an HCI event or ACL packet the software stack's read is still
  * pending: these re-arm it */
 static int rearm_intr_cookie;
 static int rearm_bulk_in_cookie;
 static bool rearm_intr_needed;
 static bool rearm_bulk_in_needed;
+
+/* SYSCONF, read and patched by main() before the OH1 hooks are installed. The
+ * module's memory is fixed and nearly full: once main() is done with it, the
+ * injected message heap uses it (ensure_initalized(), from the hooks). */
+static u8 boot_buffer[CONF_SIZE] ATTRIBUTE_ALIGN(32);
+static_assert(sizeof(boot_buffer) >= INJMESSAGE_HEAP_SIZE, "boot buffer too small");
 
 /* Function prototypes */
 
@@ -263,6 +280,11 @@ int bt_ds4_platform_send_acl(const void *data, u16 len)
 }
 
 /* Our HCI command completed: let the software stack's held commands through */
+bool bt_ds4_platform_host_page_scan(void)
+{
+    return hci_can_request_connection();
+}
+
 void bt_ds4_platform_release_held_commands(void)
 {
     while (num_held_commands > 0) {
@@ -487,6 +509,53 @@ static bool rearm_read(bool *needed, ipcmessage *hand_down_msg, bool *hand_down_
     return fwd && *ret_msg != NULL;
 }
 
+/* An ACL packet from the controller */
+enum {
+    ACL_DELIVER,
+    ACL_SWALLOWED,
+    ACL_WAIT
+};
+static int acl_in_disposition(const u8 *data, int len, bool give_up)
+{
+    u16 handle = (data[0] | data[1] << 8) & 0x0fff;
+
+    /* A Bluetooth DS4's is ours */
+    if (bt_ds4_filter_acl_in(data, len))
+        return ACL_SWALLOWED;
+    if (hci_state_knows_phys_handle(handle))
+        return ACL_DELIVER;
+    if (!give_up && !bt_ds4_is_stale_handle(handle)) {
+        if (!held_acl)
+            dbglog(DL_ACL_HELD, 0, handle, 0);
+        return ACL_WAIT;
+    }
+    return bt_ds4_filter_stale_acl(handle) ? ACL_SWALLOWED : ACL_DELIVER;
+}
+
+/* See if the held ACL packet can go now (a Connection Complete was just seen),
+ * or give up waiting */
+static void retry_held_acl(bool give_up)
+{
+    int d;
+
+    if (!held_acl)
+        return;
+    d = acl_in_disposition(usb_bulk_in_hand_down_msg_data, held_acl_len, give_up);
+    if (d == ACL_WAIT)
+        return;
+    held_acl = false;
+    usb_bulk_in_hand_down_msg_pending = false;
+    if (d == ACL_DELIVER) {
+        hci_state_handle_acl_data_in_response_from_controller(usb_bulk_in_hand_down_msg_data,
+                                                              held_acl_len);
+        usb_bulk_in_hand_down_msg.result = held_acl_len;
+        handle_bulk_intr_ready_message(&usb_bulk_in_hand_down_msg, pending_usb_bulk_in_msg_queue_id,
+                                       ready_usb_bulk_in_msg_queue_id);
+    }
+    /* Reads the stack posted meanwhile are waiting for a hand down */
+    request_rearm(&rearm_bulk_in_needed, &rearm_bulk_in_cookie);
+}
+
 /* Hooked functions */
 
 static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 flags)
@@ -516,6 +585,8 @@ static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 fl
             input_devices_tick();
             bt_ds4_tick();
             fake_wiimote_mgr_tick_devices();
+            if (held_acl && ++held_acl_ticks > UNKNOWN_ACL_WAIT)
+                retry_held_acl(true);
             fwd_to_usb = false;
             /* Retry what couldn't be queued earlier */
             if (num_held_commands > 0 && !bt_ds4_hci_command_busy())
@@ -609,9 +680,12 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
                 dbglog(retval == 0 ? DL_EVENT_DS4 : DL_EVENT, code, b, c);
             if (retval == 0) {
                 request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+                /* (A DS4's Connection Complete, perhaps) */
+                retry_held_acl(false);
                 return IOS_OK;
             }
             hci_state_handle_hci_event_from_controller(data, retval);
+            retry_held_acl(false);
         }
         ready_msg->result = retval;
         ret = handle_bulk_intr_ready_message(ready_msg, pending_usb_intr_msg_queue_id,
@@ -627,11 +701,16 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
         if (retval > 0) {
             vector = ready_msg->ioctlv.vector;
             data = vector[2].data;
-            /* So is a Bluetooth DS4's data */
-            u16 acl_handle = (((u8 *)data)[0] | ((u8 *)data)[1] << 8) & 0x0fff;
-            if (bt_ds4_filter_acl_in(data, retval) ||
-                (!hci_state_knows_phys_handle(acl_handle) && bt_ds4_filter_stale_acl(acl_handle))) {
+            switch (acl_in_disposition(data, retval, false)) {
+            case ACL_SWALLOWED:
                 request_rearm(&rearm_bulk_in_needed, &rearm_bulk_in_cookie);
+                return IOS_OK;
+            case ACL_WAIT:
+                /* The buffer is in use until retry_held_acl() */
+                held_acl = true;
+                held_acl_len = retval;
+                held_acl_ticks = 0;
+                usb_bulk_in_hand_down_msg_pending = true;
                 return IOS_OK;
             }
             hci_state_handle_acl_data_in_response_from_controller(data, retval);
@@ -686,7 +765,7 @@ static int ensure_initalized(void)
             return ret;
 
         /* Initialize global state */
-        injmessage_init_heap();
+        injmessage_init_heap(boot_buffer);
         hci_state_reset();
         input_devices_init();
         fake_wiimote_mgr_init();
@@ -829,7 +908,7 @@ static void read_bt_ds4_list(void)
 
 int main(void)
 {
-    static u8 conf_buffer[CONF_SIZE];
+    u8 *conf_buffer = boot_buffer;
     int ret;
 
     /* Print info */

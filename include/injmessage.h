@@ -10,7 +10,9 @@ typedef struct {
     u8 data[];
 } ATTRIBUTE_PACKED injmessage;
 
-int injmessage_init_heap(void);
+#define INJMESSAGE_HEAP_SIZE (4 * 1024)
+/* mem: INJMESSAGE_HEAP_SIZE bytes, 32-byte aligned */
+int injmessage_init_heap(void *mem);
 void injmessage_free(void *msg);
 bool is_message_injected(const void *msg);
 
@@ -29,6 +31,8 @@ int inject_hci_event_return_link_keys(u8 num_keys, const bdaddr_t *bdaddr,
                                       const u8 key[][HCI_KEY_SIZE]);
 int inject_hci_event_con_pkt_type_changed(u16 con_handle, u16 pkt_type);
 int inject_hci_event_auth_compl(u8 status, u16 con_handle);
+int inject_hci_event_encryption_change(u16 con_handle, u8 enable);
+int inject_hci_event_inquiry_result(const bdaddr_t *bdaddr, u8 uclass0, u8 uclass1, u8 uclass2);
 int inject_hci_event_remote_name_req_compl(u8 status, const bdaddr_t *bdaddr, const char *name);
 int inject_hci_event_read_remote_features_compl(u16 con_handle,
                                                 const u8 features[static HCI_FEATURES_SIZE]);
@@ -39,6 +43,7 @@ int inject_hci_event_read_clock_offset_compl(u16 con_handle, u16 clock_offset);
 /* L2CAP injection helpers */
 int inject_l2cap_packet(u16 hci_con_handle, u16 dcid, const void *data, u16 size);
 int inject_l2cap_connect_req(u16 hci_con_handle, u16 psm, u16 scid);
+int inject_l2cap_connect_rsp(u16 hci_con_handle, u8 ident, u16 dcid, u16 scid, u16 result);
 int inject_l2cap_disconnect_req(u16 hci_con_handle, u16 dcid, u16 scid);
 int inject_l2cap_disconnect_rsp(u16 hci_con_handle, u8 ident, u16 dcid, u16 scid);
 int inject_l2cap_config_req(u16 hci_con_handle, u16 remote_cid, u16 mtu, u16 flush_time_out);

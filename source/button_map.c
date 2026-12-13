@@ -86,6 +86,15 @@ static inline void map_ir_dot(struct ir_dot_t ir_dots[static IR_MAX_DOTS],
     ir_dots[1].y = dot->y + vert_offset;
 }
 
+/* The touchpad's range (bm_map_ir_direct()): mirrored by map_ir_dot() about
+ * the same centre as IR_DOT_CENTER_MIN_X..MAX_X (their sum is 1023) */
+#define IR_DIRECT_MIN_X IR_HORIZONTAL_OFFSET
+#define IR_DIRECT_MAX_X (1023 - IR_HORIZONTAL_OFFSET)
+#define IR_DIRECT_MIN_Y IR_VERTICAL_OFFSET
+#define IR_DIRECT_MAX_Y (767 - IR_VERTICAL_OFFSET)
+_Static_assert(IR_DIRECT_MIN_X + IR_DIRECT_MAX_X == IR_DOT_CENTER_MIN_X + IR_DOT_CENTER_MAX_X,
+               "the touchpad is mirrored about the camera's centre");
+
 void bm_map_ir_direct(
     /* Inputs */
     s16 x, s16 y,
@@ -99,10 +108,15 @@ void bm_map_ir_direct(
         return;
     }
 
-    dot.x = IR_DOT_CENTER_MIN_X +
-            ((int)x * (IR_DOT_CENTER_MAX_X - IR_DOT_CENTER_MIN_X)) / EGC_GAMEPAD_TOUCH_RES;
-    dot.y = IR_DOT_CENTER_MIN_Y +
-            ((int)y * (IR_DOT_CENTER_MAX_Y - IR_DOT_CENTER_MIN_Y)) / EGC_GAMEPAD_TOUCH_RES;
+    /* No margins: the whole touchpad covers as much of the camera's view as
+     * the two dots allow, both still in view (the pair's centre at least
+     * IR_HORIZONTAL_OFFSET from the sides, and IR_VERTICAL_OFFSET from the top
+     * and bottom, as map_ir_dot() moves them that much up or down for the
+     * sensor bar's position). The touchpad's centre stays the camera's. */
+    dot.x =
+        IR_DIRECT_MIN_X + ((int)x * (IR_DIRECT_MAX_X - IR_DIRECT_MIN_X)) / EGC_GAMEPAD_TOUCH_RES;
+    dot.y =
+        IR_DIRECT_MIN_Y + ((int)y * (IR_DIRECT_MAX_Y - IR_DIRECT_MIN_Y)) / EGC_GAMEPAD_TOUCH_RES;
     map_ir_dot(ir_dots, &dot);
 }
 

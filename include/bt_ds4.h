@@ -21,9 +21,8 @@
 
 /* How many listed controllers are read from ds4wiibt.dat */
 #define BT_DS4_MAX_LISTED 16
-/* How many can be connected at once: as many as there are input device slots
- * (input_device.c). A connection beyond that is left to the software stack,
- * which doesn't know the device and drops it. */
+/* How many can be connected at once (input_device.c has a slot for each, as
+ * well as for the USB devices). A connection beyond that is rejected. */
 #define BT_DS4_MAX_CONNECTIONS 2
 
 #define BT_DS4_LIST_PATH "/shared2/sys/ds4wiibt.dat"
@@ -47,6 +46,11 @@ int bt_ds4_filter_hci_event(u8 *event, int len);
  * and must not be delivered to the software stack. */
 bool bt_ds4_filter_acl_in(const u8 *acl, int len);
 
+/* The controller has num_acl_pkts ACL buffers (Read_Buffer_Size): the software
+ * stack must not count on the ones our packets use. Returns how many to keep
+ * from it (0 if no DS4 is listed). */
+int bt_ds4_reserve_acl_buffers(int num_acl_pkts);
+
 /* True while one of our own HCI commands is in flight: the software stack's next
  * command must be held back until bt_ds4_platform_release_held_commands() */
 bool bt_ds4_hci_command_busy(void);
@@ -56,7 +60,6 @@ void bt_ds4_note_host_hci_command(u16 opcode);
 /* Periodic tick, 200 Hz */
 void bt_ds4_tick(void);
 
-/* For input_device.c: resume a suspended Bluetooth DS4 */
 /* The software stack wants to reset the controller (as libogc does before a
  * game is launched). A reset doesn't tell the DS4s, which would stay connected
  * across the IOS reload with nobody knowing them: disconnect them first, so
@@ -65,14 +68,19 @@ bool bt_ds4_hold_reset(void);
 /* ACL data on a connection nobody in this IOS knows (one that survived an IOS
  * reload): disconnect it. True: swallow the data. */
 bool bt_ds4_filter_stale_acl(u16 handle);
+/* Whether a connection is one bt_ds4_filter_stale_acl() is disconnecting */
+bool bt_ds4_is_stale_handle(u16 handle);
 /* The software stack disconnected the fake Wiimote this DS4 drives: disconnect
  * the DS4 too, so it turns off as a Wiimote would */
 void bt_ds4_disconnect_device(egc_input_device_t *device);
+/* For input_device.c: resume a suspended Bluetooth DS4 */
 int bt_ds4_resume(egc_input_device_t *device);
 
 /* Provided by main.c (or the host test) */
 int bt_ds4_platform_send_hci_command(const void *data, u16 len);
 int bt_ds4_platform_send_acl(const void *data, u16 len);
 void bt_ds4_platform_release_held_commands(void);
+/* Whether the software stack has page scan on (it may be kept on for us) */
+bool bt_ds4_platform_host_page_scan(void);
 
 #endif

@@ -11,6 +11,31 @@
 
 static fake_wiimote_t fake_wiimotes[MAX_FAKE_WIIMOTES];
 
+/* The stack looks for discoverable devices (HOME menu "Reconnect", sync):
+ * while it does, and for a while after (it inquires again and again), fake
+ * Wiimotes are found rather than connecting by themselves, which the stack
+ * ignores then. */
+#define INQUIRY_QUIET (3 * 200)
+static bool inquiry_active;
+static u16 inquiry_quiet_ticks = INQUIRY_QUIET;
+/* Fake Wiimotes reported in this inquiry (bit per fake Wiimote) */
+static u8 inquiry_reported;
+
+void fake_wiimote_mgr_inquiry(bool active)
+{
+    if (active == inquiry_active)
+        return;
+    dbglog(DL_INQUIRY, active, 0, 0);
+    inquiry_active = active;
+    inquiry_quiet_ticks = 0;
+    inquiry_reported = 0;
+}
+
+static bool in_sync_mode(void)
+{
+    return inquiry_active || inquiry_quiet_ticks < INQUIRY_QUIET;
+}
+
 void fake_wiimote_mgr_init(void)
 {
     for (int i = 0; i < MAX_FAKE_WIIMOTES; i++)
@@ -45,25 +70,73 @@ static inline void fake_wiimote_mgr_check_assign_input_devices(void)
 {
     input_device_t *input_device;
 
+    bool sync = in_sync_mode();
+
     /* Find if there's a fake Wiimote without an input device assigned */
     for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
         if (fake_wiimotes[i].active)
             continue;
 
-        input_device = input_device_get_unassigned();
+        /* While the stack looks for devices, only the controllers asked to
+         * be found (PS, or 1 + 2) get one, as a discoverable Wii Remote */
+        if (sync)
+            input_device = input_device_get_discoverable();
+        else if (hci_can_request_connection())
+            input_device = input_device_get_unassigned();
+        else
+            input_device = NULL;
         if (input_device) {
             input_device_assign_wiimote(input_device, &fake_wiimotes[i]);
-            dbglog(DL_FAKE_ASSIGN, i, 0, 0);
+            dbglog(DL_FAKE_ASSIGN, i, sync, 0);
             fake_wiimote_init_state(&fake_wiimotes[i], input_device);
+            if (sync)
+                fake_wiimotes[i].baseband_state = BASEBAND_STATE_DISCOVERABLE;
             fake_wiimotes[i].active = true;
         }
     }
 }
 
+/* Answer the inquiry for a discoverable fake Wiimote: the one waiting
+ * longest first, one each tick, each once an inquiry */
+static void report_discoverable(void)
+{
+    fake_wiimote_t *found = NULL;
+    int index = 0;
+
+    for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
+        fake_wiimote_t *w = &fake_wiimotes[i];
+        if (w->active && w->baseband_state == BASEBAND_STATE_DISCOVERABLE &&
+            !(inquiry_reported & BIT(i)) && (!found || w->setup_ticks > found->setup_ticks)) {
+            found = w;
+            index = i;
+        }
+    }
+    if (found &&
+        inject_hci_event_inquiry_result(&found->bdaddr, WIIMOTE_HCI_CLASS_0, WIIMOTE_HCI_CLASS_1,
+                                        WIIMOTE_HCI_CLASS_2) == IOS_OK) {
+        inquiry_reported |= BIT(index);
+        dbglog(DL_FAKE_FOUND, index, 0, 0);
+    }
+}
+
 void fake_wiimote_mgr_tick_devices(void)
 {
-    if (hci_can_request_connection())
-        fake_wiimote_mgr_check_assign_input_devices();
+    if (!inquiry_active && inquiry_quiet_ticks < INQUIRY_QUIET)
+        inquiry_quiet_ticks++;
+
+    /* The stack stopped looking: discoverable fake Wiimotes connect by
+     * themselves again (as soon as the manager assigns them) */
+    if (!in_sync_mode()) {
+        for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
+            if (fake_wiimotes[i].active &&
+                fake_wiimotes[i].baseband_state == BASEBAND_STATE_DISCOVERABLE)
+                fake_wiimote_disconnect(&fake_wiimotes[i]);
+        }
+    }
+
+    fake_wiimote_mgr_check_assign_input_devices();
+    if (inquiry_active)
+        report_discoverable();
 
     for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
         if (fake_wiimotes[i].active)
@@ -105,34 +178,49 @@ static inline bool does_hci_con_handle_belong_to_fake_wiimote(u16 hci_con_handle
     return get_fake_wiimote_for_hci_con_handle(hci_con_handle) != NULL;
 }
 
-static bool fake_wiimote_mgr_handle_hci_cmd_accept_con(const bdaddr_t *bdaddr, u8 role)
+/* The fake Wiimote of this bdaddr, if it has a connection request the stack
+ * hasn't answered. An answer that comes too late (after the request timed out,
+ * the fake Wiimote perhaps given to another input device since) is not ours:
+ * it goes to the controller, which has no such request and says so. */
+static fake_wiimote_t *fake_wiimote_waiting_for_answer(const bdaddr_t *bdaddr)
 {
     int i;
 
-    /* Check if the bdaddr belongs to a fake wiimote */
-    if (does_bdaddr_belong_to_fake_wiimote(bdaddr, &i)) {
-        fake_wiimote_handle_hci_cmd_accept_con(&fake_wiimotes[i], role);
-        return true;
+    if (!does_bdaddr_belong_to_fake_wiimote(bdaddr, &i))
+        return NULL;
+    if (!fake_wiimotes[i].active || fake_wiimotes[i].baseband_state != BASEBAND_STATE_INACTIVE) {
+        dbglog(DL_FAKE_LATE_ANSWER, i, fake_wiimotes[i].baseband_state, 0);
+        return NULL;
     }
+    return &fake_wiimotes[i];
+}
 
-    return false;
+static bool fake_wiimote_mgr_handle_hci_cmd_accept_con(const bdaddr_t *bdaddr, u8 role)
+{
+    fake_wiimote_t *wiimote = fake_wiimote_waiting_for_answer(bdaddr);
+
+    if (!wiimote)
+        return false;
+    fake_wiimote_handle_hci_cmd_accept_con(wiimote, role);
+    return true;
 }
 
 static bool fake_wiimote_mgr_handle_hci_cmd_reject_con(const bdaddr_t *bdaddr, u8 reason)
 {
-    int i;
+    fake_wiimote_t *wiimote = fake_wiimote_waiting_for_answer(bdaddr);
 
-    /* Check if the bdaddr belongs to a fake wiimote */
-    if (does_bdaddr_belong_to_fake_wiimote(bdaddr, &i)) {
-        /* TODO: Send inject_hci_event_command_status(HCI_CMD_REJECT_CON) ? */
-        /* Connection rejected to our fake wiimote. Disconnect */
-        LOG_DEBUG("Connection to fake Wiimote %d rejected!\n", i);
-        dbglog(DL_FAKE_REJECT, i, 0, 0);
-        fake_wiimote_disconnect(&fake_wiimotes[i]);
-        return true;
-    }
+    if (!wiimote)
+        return false;
 
-    return false;
+    /* Connection rejected to our fake wiimote. As a controller does: Command
+     * Status, then a Connection Complete with the reason as its status */
+    LOG_DEBUG("Connection to fake Wiimote %d rejected!\n", (int)(wiimote - fake_wiimotes));
+    dbglog(DL_FAKE_REJECT, wiimote - fake_wiimotes, reason, 0);
+    inject_hci_event_command_status(HCI_CMD_REJECT_CON);
+    inject_hci_event_con_compl(bdaddr, 0, reason);
+    /* (Still in BASEBAND_STATE_INACTIVE: no Disconnection Complete) */
+    fake_wiimote_disconnect(wiimote);
+    return true;
 }
 
 static bool fake_wiimote_mgr_handle_hci_cmd_disconnect(u16 hci_con_handle, u8 reason)
@@ -184,6 +272,39 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
         handled = fake_wiimote_mgr_handle_hci_cmd_reject_con(&cp->bdaddr, cp->reason);
         break;
     }
+    case HCI_CMD_CREATE_CON: {
+        hci_create_con_cp *cp = payload;
+        int i;
+        /* The stack connects to a fake Wiimote it found. One that isn't
+         * discoverable goes to the controller, which can't find it. */
+        if (does_bdaddr_belong_to_fake_wiimote(&cp->bdaddr, &i) && fake_wiimotes[i].active &&
+            fake_wiimotes[i].baseband_state == BASEBAND_STATE_DISCOVERABLE) {
+            fake_wiimote_handle_hci_cmd_create_con(&fake_wiimotes[i]);
+            handled = true;
+        }
+        break;
+    }
+    case HCI_CMD_SWITCH_ROLE: {
+        hci_switch_role_cp *cp = payload;
+        int i;
+        if (does_bdaddr_belong_to_fake_wiimote(&cp->bdaddr, &i) &&
+            fake_wiimote_is_connected(&fake_wiimotes[i])) {
+            inject_hci_event_command_status(HCI_CMD_SWITCH_ROLE);
+            inject_hci_event_role_change(&cp->bdaddr, cp->role);
+            handled = true;
+        }
+        break;
+    }
+    case HCI_CMD_SET_CON_ENCRYPTION: {
+        hci_set_con_encryption_cp *cp = payload;
+        con_handle = le16toh(cp->con_handle);
+        if (does_hci_con_handle_belong_to_fake_wiimote(con_handle)) {
+            inject_hci_event_command_status(HCI_CMD_SET_CON_ENCRYPTION);
+            inject_hci_event_encryption_change(con_handle, cp->encryption_enable);
+            handled = true;
+        }
+        break;
+    }
     case HCI_CMD_CHANGE_CON_PACKET_TYPE: {
         hci_change_con_pkt_type_cp *cp = payload;
         con_handle = le16toh(cp->con_handle);
@@ -210,14 +331,13 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
         break;
     }
     case HCI_CMD_REMOTE_NAME_REQ: {
-        int index;
         hci_remote_name_req_cp *cp = payload;
-        if (does_bdaddr_belong_to_fake_wiimote(&cp->bdaddr, &index)) {
-            char name[32];
-            snprintf(name, sizeof(name), "Fake Wiimote %d", index);
+        if (does_bdaddr_belong_to_fake_wiimote(&cp->bdaddr, NULL)) {
+            /* A Wii Remote's name: the stack keeps only devices called so
+             * when it looks for them */
             ret = inject_hci_event_command_status(HCI_CMD_REMOTE_NAME_REQ);
             assert(ret == IOS_OK);
-            ret = inject_hci_event_remote_name_req_compl(0, &cp->bdaddr, name);
+            ret = inject_hci_event_remote_name_req_compl(0, &cp->bdaddr, "Nintendo RVL-CNT-01");
             assert(ret == IOS_OK);
             handled = true;
         }
@@ -283,6 +403,7 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
         break;
     }
     case HCI_CMD_RESET:
+        fake_wiimote_mgr_inquiry(false);
         for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
             if (fake_wiimotes[i].active) {
                 /* Unassign the currently assigned input device (if any) */

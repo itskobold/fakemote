@@ -8,8 +8,23 @@
 #include "utils.h"
 #include "wiimote.h"
 
-#define MAX_INPUT_DEVS  2
+/* As many as can be connected: two USB devices (EGC's ogc backend) and the
+ * Bluetooth DS4s. There are fewer fake Wiimotes: the others wait for one. */
+#define MAX_INPUT_DEVS  (2 + BT_DS4_MAX_CONNECTIONS)
 #define RECONNECT_DELAY 200 /* 1s @ 200Hz */
+/* After PS, or the buttons mapped to 1 + 2, a controller without a fake
+ * Wiimote is discoverable for this long, as a Wii Remote is after 1 + 2 */
+#define SYNC_WINDOW  (20 * 200)
+#define SYNC_BUTTONS (BIT(EGC_GAMEPAD_BUTTON_NORTH) | BIT(EGC_GAMEPAD_BUTTON_WEST))
+
+/* Share + Options (any controller) saves the diagnostic log: the player LEDs
+ * show the result (green: saved, red: not) for this long */
+#define SAVE_COMBO       (BIT(EGC_GAMEPAD_BUTTON_BACK) | BIT(EGC_GAMEPAD_BUTTON_START))
+#define SAVE_FEEDBACK    200 /* 1s @ 200Hz */
+#define SAVE_LEDS_OK     0x4 /* the DS4 shows player 3's green */
+#define SAVE_LEDS_FAILED 0x2 /* and player 2's red */
+
+#define SONY_VID 0x054c
 
 static const struct {
     u16 wiimote_button_map[EGC_GAMEPAD_BUTTON_COUNT];
@@ -96,11 +111,40 @@ static struct input_device_t {
      * along the Wiimote's X and Z axes, and the last usable sin/cos (Q12) */
     s32 roll_x, roll_z;
     s16 roll_sin, roll_cos;
+    bool save_combo_held;
+    /* Ticks left being discoverable (see SYNC_WINDOW) */
+    u16 sync_ticks;
+    u16 save_feedback_ticks;
 } input_devices[MAX_INPUT_DEVS];
+
+static bool is_usb_ds4(const egc_input_device_t *device)
+{
+    return device->connection == EGC_CONNECTION_USB && device->desc &&
+           device->desc->vendor_id == SONY_VID &&
+           (device->desc->product_id == 0x05c4 || device->desc->product_id == 0x09cc);
+}
+
+/* A DS4 plugged in while connected over Bluetooth (charging, say) is both a USB
+ * and a Bluetooth device. We can't tell whether a USB DS4 is the same
+ * controller as a Bluetooth one, so while any Bluetooth DS4 is connected the USB
+ * DS4s are left alone: no fake Wiimote of their own, which would make one
+ * controller two players. */
+static bool bt_device_present(void)
+{
+    for (int i = 0; i < ARRAY_SIZE(input_devices); i++)
+        if (input_devices[i].device && input_devices[i].device->connection == EGC_CONNECTION_BT)
+            return true;
+    return false;
+}
+
+static bool is_ignored(const input_device_t *input_device)
+{
+    return is_usb_ds4(input_device->device) && bt_device_present();
+}
 
 /* EGC accelerometer units (EGC_ACCELEROMETER_RES_PER_G per g, signed) to the
  * Wiimote's 10-bit unsigned values, using the calibration its EEPROM reports */
-static u16 accel_egc_to_wiimote(s16 v)
+static u16 accel_egc_to_wiimote(s32 v)
 {
     int w = ACCEL_ZERO_G + (int)v * (ACCEL_ONE_G - ACCEL_ZERO_G) / EGC_ACCELEROMETER_RES_PER_G;
     if (w < 0)
@@ -133,14 +177,14 @@ static u32 isqrt(u32 v)
  * along the Wiimote's X axis (positive to its left) and Z axis (up out of its
  * face) gives the roll; rolled clockwise as seen from behind, the camera's
  * picture turns anticlockwise around its centre. */
-static void rotate_ir_dots(input_device_t *input_device, const egc_accelerometer_t *acc,
+static void rotate_ir_dots(input_device_t *input_device, s32 acc_x, s32 acc_z,
                            struct ir_dot_t ir_dots[static IR_MAX_DOTS])
 {
     s32 r;
 
     /* Smooth out the accelerometer's noise */
-    input_device->roll_x += (acc->x - input_device->roll_x) / 4;
-    input_device->roll_z += (acc->z - input_device->roll_z) / 4;
+    input_device->roll_x += (acc_x - input_device->roll_x) / 4;
+    input_device->roll_z += (acc_z - input_device->roll_z) / 4;
 
     /* Pointing almost straight up or down there is no roll to measure: keep
      * the last one */
@@ -171,6 +215,30 @@ static void rotate_ir_dots(input_device_t *input_device, const egc_accelerometer
     }
 }
 
+/* The accelerometer in the Wiimote's axes: X to its left, Y forward (to the
+ * screen) and Z up out of its face. Returns false if the device's axes are not
+ * known to be those (the roll is then not used for the pointer). */
+static bool get_wiimote_accel(const input_device_t *input_device, s32 acc[3])
+{
+    const egc_input_device_t *device = input_device->device;
+    const egc_accelerometer_t *a = &device->state.gamepad.accelerometer[0];
+
+    if (is_usb_ds4(device)) {
+        /* EGC's USB DS4 driver gives the DS4's own axes (X to its right, Y up
+         * out of its face, Z towards the player) with X negated: the same
+         * conversion as bt_ds4.c's */
+        acc[0] = a->x;
+        acc[1] = -a->z;
+        acc[2] = a->y;
+        return true;
+    }
+    acc[0] = a->x;
+    acc[1] = a->y;
+    acc[2] = a->z;
+    /* bt_ds4.c gives Wiimote axes */
+    return device->connection == EGC_CONNECTION_BT;
+}
+
 static inline bool has_button(egc_input_device_t *device, egc_gamepad_button_e button)
 {
     return device->desc->available_buttons & BIT(button);
@@ -190,16 +258,25 @@ void input_devices_init(void)
         input_devices[i].device = NULL;
 }
 
-void input_device_handle_added(egc_input_device_t *device, void *userdata)
+bool input_device_add(egc_input_device_t *device)
 {
+    /* EGC's backend can run out of device descriptions */
+    if (!device->desc) {
+        dbglog(DL_INPUT_FULL, 1, device->connection, 0);
+        return false;
+    }
+
     /* Find a free input device slot */
     for (int i = 0; i < ARRAY_SIZE(input_devices); i++) {
         if (!input_devices[i].device) {
             input_devices[i].device = device;
-            dbglog(DL_INPUT_ADD, i, 0, 0);
+            dbglog(DL_INPUT_ADD, i, device->connection, 0);
             /* No assigned fake Wiimote yet */
             input_devices[i].assigned_wiimote = NULL;
             input_devices[i].reconnect_delay = 0;
+            /* A Bluetooth controller connects when its PS button is pressed:
+             * that's a request to be found too */
+            input_devices[i].sync_ticks = device->connection == EGC_CONNECTION_BT ? SYNC_WINDOW : 0;
             input_devices[i].extension = WIIMOTE_EXT_NUNCHUK;
             /* An index into ir_emu_modes[]: start with the touchpad if there is one */
             input_devices[i].ir_emu_mode_idx = 0;
@@ -211,6 +288,8 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
             input_devices[i].roll_z = EGC_ACCELEROMETER_RES_PER_G;
             input_devices[i].roll_sin = 0;
             input_devices[i].roll_cos = 4096;
+            input_devices[i].save_combo_held = false;
+            input_devices[i].save_feedback_ticks = 0;
 
             if (has_button(device, EGC_GAMEPAD_BUTTON_LEFT_STICK) &&
                 has_button(device, EGC_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
@@ -229,9 +308,18 @@ void input_device_handle_added(egc_input_device_t *device, void *userdata)
                 /* TODO; figure out another combination */
                 input_devices[i].switch_ir_emu_mode_combo = 0;
             }
-            break;
+            return true;
         }
     }
+
+    dbglog(DL_INPUT_FULL, 0, device->connection, 0);
+    return false;
+}
+
+void input_device_handle_added(egc_input_device_t *device, void *userdata)
+{
+    /* Nothing to undo for a USB device without a slot: it is just not used */
+    input_device_add(device);
 }
 
 void input_device_handle_removed(egc_input_device_t *device, void *userdata)
@@ -253,21 +341,74 @@ void input_device_handle_removed(egc_input_device_t *device, void *userdata)
     input_device->device = NULL;
 }
 
+/* Share + Options saves the diagnostic log, on any controller and whether or
+ * not it has a fake Wiimote */
+static void check_save_combo(input_device_t *input_device)
+{
+    bool held = (input_device->device->state.gamepad.buttons & SAVE_COMBO) == SAVE_COMBO;
+
+    if (held && !input_device->save_combo_held) {
+        bool saved = dbglog_save() > 0;
+        input_device_set_leds(input_device, saved ? SAVE_LEDS_OK : SAVE_LEDS_FAILED);
+        input_device->save_feedback_ticks = SAVE_FEEDBACK;
+    }
+    input_device->save_combo_held = held;
+
+    /* Then the player LEDs again */
+    if (input_device->save_feedback_ticks && --input_device->save_feedback_ticks == 0 &&
+        input_device->assigned_wiimote)
+        input_device_set_leds(input_device, input_device->assigned_wiimote->status.leds);
+}
+
 void input_devices_tick(void)
 {
     for (int i = 0; i < ARRAY_SIZE(input_devices); i++) {
-        if (input_devices[i].device && !input_devices[i].assigned_wiimote) {
-            if (input_devices[i].reconnect_delay > 0)
-                input_devices[i].reconnect_delay--;
+        input_device_t *input_device = &input_devices[i];
+
+        if (!input_device->device)
+            continue;
+
+        check_save_combo(input_device);
+
+        /* A Bluetooth DS4 connected: a USB DS4 gives up its fake Wiimote */
+        if (input_device->assigned_wiimote && is_ignored(input_device)) {
+            dbglog(DL_USB_IGNORED, i, 0, 0);
+            fake_wiimote_disconnect(input_device->assigned_wiimote);
+        }
+
+        if (!input_device->assigned_wiimote) {
+            u32 buttons = input_device->device->state.gamepad.buttons;
+            if (input_device->reconnect_delay > 0)
+                input_device->reconnect_delay--;
+            if ((buttons & BIT(EGC_GAMEPAD_BUTTON_GUIDE)) ||
+                (buttons & SYNC_BUTTONS) == SYNC_BUTTONS)
+                input_device->sync_ticks = SYNC_WINDOW;
+            else if (input_device->sync_ticks)
+                input_device->sync_ticks--;
         }
     }
+}
+
+input_device_t *input_device_get_discoverable(void)
+{
+    input_device_t *found = NULL;
+
+    /* The one that asked first */
+    for (int i = 0; i < ARRAY_SIZE(input_devices); i++) {
+        input_device_t *in = &input_devices[i];
+        if (in->device && !in->assigned_wiimote && in->sync_ticks && !is_ignored(in) &&
+            (!found || in->sync_ticks < found->sync_ticks))
+            found = in;
+    }
+
+    return found;
 }
 
 input_device_t *input_device_get_unassigned(void)
 {
     for (int i = 0; i < ARRAY_SIZE(input_devices); i++) {
         if (input_devices[i].device && !input_devices[i].assigned_wiimote &&
-            input_devices[i].reconnect_delay == 0) {
+            input_devices[i].reconnect_delay == 0 && !is_ignored(&input_devices[i])) {
             return &input_devices[i];
         }
     }
@@ -278,6 +419,7 @@ input_device_t *input_device_get_unassigned(void)
 void input_device_assign_wiimote(input_device_t *input_device, fake_wiimote_t *wiimote)
 {
     input_device->assigned_wiimote = wiimote;
+    input_device->sync_ticks = 0;
 }
 
 void input_device_release_wiimote(input_device_t *input_device)
@@ -325,10 +467,13 @@ bool input_device_report_input(input_device_t *input_device)
 {
     const egc_input_state_t *input = &input_device->device->state;
     fake_wiimote_t *wiimote = input_device->assigned_wiimote;
+    u32 buttons = input->gamepad.buttons;
     u16 wiimote_buttons = 0;
     union wiimote_extension_data_t extension_data;
     struct ir_dot_t ir_dots[IR_MAX_DOTS];
     enum bm_ir_emulation_mode_e ir_emu_mode;
+    s32 acc[3];
+    bool acc_in_wiimote_axes = false;
 
     if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_mapping,
                                 input_device->switch_mapping_combo)) {
@@ -350,16 +495,29 @@ bool input_device_report_input(input_device_t *input_device)
         bm_ir_emulation_state_reset(&input_device->ir_emu_state);
     }
 
+    /* The buttons of a combo held to switch modes aren't pressed for the game
+     * (L3 + L1 would press HOME too, for as long as they're held) */
+    if (input_device->switch_mapping_combo &&
+        (buttons & input_device->switch_mapping_combo) == input_device->switch_mapping_combo)
+        buttons &= ~input_device->switch_mapping_combo;
+    if (input_device->switch_ir_emu_mode_combo &&
+        (buttons & input_device->switch_ir_emu_mode_combo) ==
+            input_device->switch_ir_emu_mode_combo)
+        buttons &= ~input_device->switch_ir_emu_mode_combo;
+    /* L3 is HOME only on controllers without a HOME (PS) button of their own */
+    if (has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE))
+        buttons &= ~BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
+
     if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
-        bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, input->gamepad.buttons,
-                       input_mappings.wiimote_button_map, &wiimote_buttons);
+        bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons, input_mappings.wiimote_button_map,
+                       &wiimote_buttons);
     }
 
     if (input_device->device->desc->num_accelerometers > 0) {
-        fake_wiimote_report_accelerometer(wiimote,
-                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].x),
-                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].y),
-                                          accel_egc_to_wiimote(input->gamepad.accelerometer[0].z));
+        acc_in_wiimote_axes = get_wiimote_accel(input_device, acc);
+        fake_wiimote_report_accelerometer(wiimote, accel_egc_to_wiimote(acc[0]),
+                                          accel_egc_to_wiimote(acc[1]),
+                                          accel_egc_to_wiimote(acc[2]));
     }
 
     ir_emu_mode = ir_emu_modes[input_device->ir_emu_mode_idx];
@@ -373,8 +531,9 @@ bool input_device_report_input(input_device_t *input_device)
             bm_map_ir_analog_axis(ir_emu_mode, &input_device->ir_emu_state, EGC_GAMEPAD_AXIS_COUNT,
                                   input->gamepad.axes, ir_analog_axis_map, ir_dots);
         }
-        if (input_device->device->desc->num_accelerometers > 0)
-            rotate_ir_dots(input_device, &input->gamepad.accelerometer[0], ir_dots);
+        /* Only if we know which way the axes point */
+        if (acc_in_wiimote_axes)
+            rotate_ir_dots(input_device, acc[0], acc[2], ir_dots);
     }
 
     fake_wiimote_report_ir_dots(wiimote, ir_dots);
@@ -382,13 +541,13 @@ bool input_device_report_input(input_device_t *input_device)
     if (input_device->extension == WIIMOTE_EXT_NONE) {
         fake_wiimote_report_input(wiimote, wiimote_buttons);
     } else if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
-        bm_map_nunchuk(EGC_GAMEPAD_BUTTON_COUNT, input->gamepad.buttons, EGC_GAMEPAD_AXIS_COUNT,
+        bm_map_nunchuk(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
                        input->gamepad.axes, 0, 0, 0, input_mappings.nunchuk_button_map,
                        input_mappings.nunchuk_analog_axis_map, &extension_data.nunchuk);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.nunchuk));
     } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
-        bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, input->gamepad.buttons, EGC_GAMEPAD_AXIS_COUNT,
+        bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
                        input->gamepad.axes, input_mappings.classic_button_map,
                        input_mappings.classic_analog_axis_map, &extension_data.classic);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,

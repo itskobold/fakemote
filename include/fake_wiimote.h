@@ -12,7 +12,10 @@
 typedef enum {
     BASEBAND_STATE_INACTIVE,
     BASEBAND_STATE_REQUEST_CONNECTION,
-    BASEBAND_STATE_COMPLETE
+    BASEBAND_STATE_COMPLETE,
+    /* Discoverable, as a Wii Remote after 1 + 2: found by the stack's inquiry,
+     * it waits for the stack to connect to it (HOME menu "Reconnect", sync) */
+    BASEBAND_STATE_DISCOVERABLE
 } baseband_state_e;
 
 typedef enum {
@@ -41,8 +44,13 @@ typedef struct fake_wiimote_t {
     /* Bluetooth connection state */
     u16 hci_con_handle;
     baseband_state_e baseband_state;
-    /* Ticks since the connection request, while the stack hasn't answered */
-    u16 conreq_ticks;
+    /* Ticks since the connection request (until the stack accepts it), or since
+     * it became discoverable (until the stack connects to it), then since the
+     * connection (until the HID channels are open) */
+    u16 setup_ticks;
+    /* The stack connected to it (Create_Connection): the stack opens the
+     * channels. Otherwise the fake Wiimote does. */
+    bool host_initiated;
     acl_state_e acl_state;
     l2cap_channel_info_t psm_sdp_chn;
     l2cap_channel_info_t psm_hid_cntl_chn;
@@ -91,6 +99,8 @@ typedef struct fake_wiimote_t {
 void fake_wiimote_init(fake_wiimote_t *wiimote, const bdaddr_t *bdaddr);
 void fake_wiimote_init_state(fake_wiimote_t *wiimote, input_device_t *input_device);
 void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role);
+/* The stack connects to a discoverable fake Wiimote (Create_Connection) */
+void fake_wiimote_handle_hci_cmd_create_con(fake_wiimote_t *wiimote);
 void fake_wiimote_release_input_device(fake_wiimote_t *wiimote);
 int fake_wiimote_disconnect(fake_wiimote_t *wiimote);
 void fake_wiimote_tick(fake_wiimote_t *wiimote);
