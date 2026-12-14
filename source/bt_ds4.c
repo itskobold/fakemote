@@ -502,7 +502,13 @@ static conn_t *conn_alloc(const u8 *bdaddr)
 static void conn_teardown(conn_t *conn)
 {
     log_bdaddr("disconnected", conn->bdaddr);
-    dbglog(DL_DS4_DOWN, conn - conns, conn->device_added, 0);
+    dbglog(DL_DS4_DOWN, conn - conns, conn->device_added, MIN2(conn->ticks / 200, 0xFFFF));
+    /* Gone within 10 s of connecting: something went wrong (a game dropping a DS4 v2),
+     * the log kept */
+    if (conn->hid_up && conn->ticks < 10 * 200) {
+        save_wanted = SAVE_KEEP;
+        save_quiet = 0;
+    }
     if (conn->device_added) {
         conn->device_added = false;
         input_device_handle_removed(&conn->device, NULL);
@@ -1080,6 +1086,14 @@ static void spk_try_send(conn_t *conn)
     }
     if (!conn->spk_on || conn->audio_stuck)
         return;
+    /* No sound until the DS4 has settled, its output report sent again for the last time
+     * (RESEND_AFTER_FULL): a DS4 v2 given sound half a second after connecting (Mario
+     * Galaxy's connection sound) ended the connection itself (v48). Meanwhile the
+     * samples are dropped */
+    if (!conn->got_full || conn->full_ticks < RESEND_AFTER_FULL[ARRAY_SIZE(RESEND_AFTER_FULL) - 1]) {
+        conn->spk_count = 0;
+        return;
+    }
     /* The link can't carry it: the samples are used up, nothing sent */
     bool link_ok = (conn->pkt_type & PKT_MULTI_SLOT) && conn->link_mode != HCI_MODE_SNIFF;
     need = ((conn->spk_phase + frames * SBC_FRAME_SAMPLES * conn->spk_step) >> 16) + 1;
@@ -1349,6 +1363,7 @@ static void hid_interrupt_data(conn_t *conn, const u8 *d, u16 len)
          * dropped (the light bar stayed white, the player's colour lost): the
          * light bar, rumble and volumes again, now it takes them */
         if (!conn->got_full) {
+            dbglog(DL_LINK, conn - conns, 7, MIN2(conn->ticks, 0xFFFF));
             conn->got_full = true;
             conn->full_ticks = 0;
             conn->output_dirty = true;

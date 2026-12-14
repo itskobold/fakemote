@@ -19,7 +19,7 @@ enum {
     DL_PAGE_SCAN,     /* a: Write_Scan_Enable value */
     DL_DS4_CMD,       /* our HCI command sent: b: opcode */
     DL_DS4_UP,        /* HID channels open, input device added: a: connection slot */
-    DL_DS4_DOWN,      /* connection gone: a: slot, b: 1 if it had an input device */
+    DL_DS4_DOWN,      /* connection gone: a: slot, b: 1 if it had an input device, c: seconds connected */
     DL_DS4_SETUP_TO,  /* HID setup timed out: a: slot */
     DL_INPUT_ADD,     /* a: input device slot, b: connection (1 USB, 2 Bluetooth) */
     DL_INPUT_REMOVE,  /* a: input device slot, b: 1 if it had a fake Wiimote */
@@ -109,7 +109,7 @@ enum {
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 47
+#define FAKEMOTE_VERSION 49
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */

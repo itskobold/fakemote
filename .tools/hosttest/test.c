@@ -66,7 +66,8 @@ void dbglog(u8 code, u8 a, u16 b, u16 c)
                                        a & 0x3f, (a >> 6) & 1, b, (c >> 8) * 2, (c & 0xff) * 4);
     }
 }
-int dbglog_save(bool keep) { (void)keep; log_saves++; return 1; }
+static int log_kept_saves;
+int dbglog_save(bool keep) { log_kept_saves += keep; log_saves++; return 1; }
 static u16 log_notes[8];
 void dbglog_note(u8 idx, u16 val) { log_notes[idx] = val; }
 void input_device_handle_removed(egc_input_device_t *d, void *u)
@@ -482,6 +483,12 @@ static void connect_sdp_first(const u8 *bd, u16 handle)
     con_compl(bd, handle, 0);
     ds4_open(0x01);
     run();
+    /* settled: its first full report, and 1.5 s (before that, no sound) */
+    if (dev) {
+        u8 rep[79];
+        input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));
+        for (int t = 0; t < 300; t++) { bt_ds4_tick(); run(); }
+    }
 }
 
 int main(void)
@@ -926,7 +933,16 @@ int main(void)
     dch_t *i2 = ds4_open(0x13); run();
     CHECK(c->open && i2->open && count_open(0x11) == 1 && count_open(0x13) == 1, "both open, no extra channels");
     CHECK(added == 2 && dev, "input device added");
-    discon_compl(0x21);
+    {
+        for (int t = 0; t < 400; t++) bt_ds4_tick();
+        int k = log_kept_saves;
+        for (int t = 0; t < 400; t++) bt_ds4_tick();
+        int k1 = log_kept_saves;
+        discon_compl(0x21);
+        for (int t = 0; t < 600; t++) bt_ds4_tick();
+        CHECK(k1 == k && log_kept_saves == k + 1, "gone 4 s after connecting: the log saved and kept (%d)",
+              log_kept_saves - k);
+    }
 
     printf("no free input device slot\n");
     reset_ds4_sim();
@@ -1315,6 +1331,33 @@ int main(void)
             input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));
         }
         discon_compl(0x37);
+    }
+
+    printf("sound straight after connecting (Mario Galaxy's connection sound)\n");
+    {
+        s16 tone[40];
+        for (int k = 0; k < 40; k++) tone[k] = (k & 1) ? 5000 : -5000;
+        reset_ds4_sim();
+        ds4_handle = 0x3A;
+        audio_new_conn = true;
+        con_req(bd1); cmd_status(0x0409, 0); con_compl(bd1, 0x3A, 0);
+        ds4_open(0x01);
+        run();
+        CHECK(dev != NULL, "connected");
+        bt_ds4_speaker_enable(dev, true);
+        run();
+        int a = audio_reports;
+        for (int i = 0; i < 40; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
+        CHECK(audio_reports == a, "no full report yet: no sound");
+        u8 rep[79];
+        input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));
+        for (int i = 0; i < 290; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
+        CHECK(audio_reports == a, "1.45 s after its first full report: still none, the samples dropped");
+        for (int i = 0; i < 40; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
+        CHECK(audio_reports > a && audio_reports - a <= 16 && log_dropped <= 0,
+              "1.5 s after it: the sound plays, the samples from before not (%d reports)", audio_reports - a);
+        SPK_OFF(dev);
+        discon_compl(0x3A);
     }
 
     printf("speaker and the link\n");

@@ -53,7 +53,7 @@ def describe(code, a, b, c):
     if code == 8:
         return f"DS4 up         slot {a} (HID channels open, input device added)"
     if code == 9:
-        return f"DS4 down       slot {a} (had input device: {b})"
+        return f"DS4 down       slot {a} (had input device: {b}), connected {c} s" + (" (soon after connecting: log kept)" if c < 10 else "")
     if code == 10:
         return f"DS4 TIMEOUT    slot {a} HID setup"
     if code == 11:
@@ -155,6 +155,8 @@ def describe(code, a, b, c):
             return f"DS4 link       slot {a}: max slots {c}"
         if what == 5:
             return f"DS4 reports    slot {a}: SHORT input reports after full ones (no touchpad, no motion): full ones asked for again"
+        if what == 7:
+            return f"DS4 reports    slot {a}: first full input report, {c * 5} ms after connecting (sound waits 1.5 s more)"
         if what == 6:
             return f"DS4 audio      slot {a}: audio format changed (v40-v45 tests): 0x{c:04X}"
         if what == 4:
