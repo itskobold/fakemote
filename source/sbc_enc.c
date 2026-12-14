@@ -9,9 +9,8 @@
 
 #define SUBBANDS 8
 #define BLOCKS   16
-#define BITPOOL  25
 
-/* 0x9C sync; 16 kHz, 16 blocks, joint stereo, SNR, 8 subbands; bitpool */
+/* 0x9C sync; 16 kHz, 16 blocks, joint stereo, SNR, 8 subbands; then the bitpool */
 #define SBC_SYNCWORD 0x9C
 #define SBC_CONFIG   0x3F
 /* Scale factors and bits per channel and subband: [sb * 2 + ch] (the order
@@ -66,7 +65,7 @@ static void analyze_block(s16 *x, const s16 *in, s32 *out)
 }
 
 /* Bit allocation, SNR method, both channels sharing the bitpool */
-static int allocate_bits(const u8 *scf, u8 *bits)
+static int allocate_bits(const u8 *scf, u8 *bits, int bitpool)
 {
     int max_bitneed = 0, bitcount = 0, slicecount = 0, bitslice, sb;
 
@@ -85,9 +84,9 @@ static int allocate_bits(const u8 *scf, u8 *bits)
             else if (scf[sb] == bitslice + 1)
                 slicecount += 2;
         }
-    } while (bitcount + slicecount < BITPOOL);
+    } while (bitcount + slicecount < bitpool);
 
-    if (bitcount + slicecount == BITPOOL) {
+    if (bitcount + slicecount == bitpool) {
         bitcount += slicecount;
         bitslice--;
     }
@@ -97,16 +96,16 @@ static int allocate_bits(const u8 *scf, u8 *bits)
         bits[sb] = b > 16 ? 16 : b;
     }
 
-    for (sb = 0; bitcount < BITPOOL && sb < NSF; sb++) {
+    for (sb = 0; bitcount < bitpool && sb < NSF; sb++) {
         if (bits[sb] >= 2 && bits[sb] < 16) {
             bits[sb]++;
             bitcount++;
-        } else if (scf[sb] == bitslice + 1 && BITPOOL > bitcount + 1) {
+        } else if (scf[sb] == bitslice + 1 && bitpool > bitcount + 1) {
             bits[sb] = 2;
             bitcount += 2;
         }
     }
-    for (sb = 0; bitcount < BITPOOL && sb < NSF; sb++) {
+    for (sb = 0; bitcount < bitpool && sb < NSF; sb++) {
         if (bits[sb] < 16) {
             bits[sb]++;
             bitcount++;
@@ -125,7 +124,7 @@ static u8 crc8(u8 crc, const u8 *p, int n)
     return crc;
 }
 
-void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out)
+void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out, u8 bitpool)
 {
     u8 scf[NSF], bits[NSF];
     u8 *p;
@@ -152,12 +151,12 @@ void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out)
         scf[sb * 2] = s;
         scf[sb * 2 + 1] = sb == SUBBANDS - 1 ? s : 0;
     }
-    allocate_bits(scf, bits);
+    allocate_bits(scf, bits, bitpool);
 
-    memset(out, 0, SBC_FRAME_LEN);
+    memset(out, 0, SBC_FRAME_LEN(bitpool));
     out[0] = SBC_SYNCWORD;
     out[1] = SBC_CONFIG;
-    out[2] = BITPOOL;
+    out[2] = bitpool;
     out[4] = 0xFE; /* join: subbands 0 to 6 */
     for (int i = 0; i < NSF / 2; i++) {
         int ch = i / (SUBBANDS / 2), sb = 2 * (i % (SUBBANDS / 2));

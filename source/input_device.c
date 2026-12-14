@@ -395,7 +395,7 @@ static void check_save_combo(input_device_t *input_device)
     bool held = (input_device->device->state.gamepad.buttons & SAVE_COMBO) == SAVE_COMBO;
 
     if (held && !input_device->save_combo_held) {
-        bool saved = dbglog_save() > 0;
+        bool saved = dbglog_save(true) > 0;
         input_device_set_leds(input_device, saved ? SAVE_LEDS_OK : SAVE_LEDS_FAILED);
         input_device->save_feedback_ticks = SAVE_FEEDBACK;
     }
@@ -545,13 +545,18 @@ bool input_device_report_input(input_device_t *input_device)
     enum bm_ir_emulation_mode_e ir_emu_mode;
     s32 acc[3];
     bool acc_in_wiimote_axes = false;
+    /* A controller with a touchpad points with it alone, but with the Classic
+     * Controller's layout (where R3 + R1 can still switch to the stick) */
+    bool touch_only = input_device->device->desc->num_touch_points > 0 &&
+                      input_device->extension != WIIMOTE_EXT_CLASSIC;
 
     if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_mapping,
                                 input_device->switch_mapping_combo)) {
         input_device->extension = next_extension(input_device->extension);
         fake_wiimote_set_extension(wiimote, input_device->extension);
         return false;
-    } else if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_ir_emu_mode,
+    } else if (!touch_only &&
+               bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_ir_emu_mode,
                                        input_device->switch_ir_emu_mode_combo)) {
         input_device->ir_emu_mode_idx =
             (input_device->ir_emu_mode_idx + 1) % ARRAY_SIZE(ir_emu_modes);
@@ -569,7 +574,7 @@ bool input_device_report_input(input_device_t *input_device)
     if (input_device->switch_mapping_combo &&
         (buttons & input_device->switch_mapping_combo) == input_device->switch_mapping_combo)
         buttons &= ~input_device->switch_mapping_combo;
-    if (input_device->switch_ir_emu_mode_combo &&
+    if (!touch_only && input_device->switch_ir_emu_mode_combo &&
         (buttons & input_device->switch_ir_emu_mode_combo) ==
             input_device->switch_ir_emu_mode_combo)
         buttons &= ~input_device->switch_ir_emu_mode_combo;
@@ -589,7 +594,8 @@ bool input_device_report_input(input_device_t *input_device)
                                           accel_egc_to_wiimote(acc[2]));
     }
 
-    ir_emu_mode = ir_emu_modes[input_device->ir_emu_mode_idx];
+    ir_emu_mode = touch_only ? BM_IR_EMULATION_MODE_DIRECT
+                             : ir_emu_modes[input_device->ir_emu_mode_idx];
     if (ir_emu_mode == BM_IR_EMULATION_MODE_NONE) {
         bm_ir_dots_set_out_of_screen(ir_dots);
     } else {

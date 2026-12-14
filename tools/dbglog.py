@@ -79,6 +79,8 @@ def describe(code, a, b, c):
             return f"fake TIMEOUT   fake Wiimote {a}: discoverable, but the stack never connected to it"
         return f"fake TIMEOUT   fake Wiimote {a}: the stack never answered the connection request"
     if code == 21:
+        if a == 1:
+            return "log not saved  (a routine save: the log to keep waits for PairMyDS4)"
         return f"log saved      result {b}"
     if code == 22:
         return f"STALE link     handle 0x{b:03X} from before this IOS: disconnecting it"
@@ -136,12 +138,14 @@ def describe(code, a, b, c):
         return (f"fake speaker   fake Wiimote {a}: {'enabled' if b & 1 else 'disabled'}"
                 f"{', muted' if b & 2 else ''} ({fmt}, volume 0x{c & 0xff:02X})")
     if code == 43:
+        if b == 0x400:
+            return f"audio resumed  slot {a}: its packets complete again, after {c * 5} ms stalled"
         if b == 0:
             return (f"AUDIO TOO SLOW slot {a}: reports keep completing late ({c * 5} ms):"
                     f" no more audio on this connection")
         part = ", the report not all sent" if b & 0x200 else ""
         return (f"AUDIO STUCK    slot {a}: its packets never completed ({b & 0xff} in flight{part},"
-                f" {c} free messages): no more audio on this connection")
+                f" {c} free messages): audio stopped until they complete")
     if code == 44:
         what, status = b & 0xff, b >> 8
         st = f" FAILED 0x{status:02X}" if status else ""
@@ -149,6 +153,10 @@ def describe(code, a, b, c):
             return f"DS4 link       slot {a}: packet types 0x{c:04X}{st}"
         if what == 2:
             return f"DS4 link       slot {a}: max slots {c}"
+        if what == 5:
+            return f"DS4 reports    slot {a}: SHORT input reports after full ones (no touchpad, no motion): full ones asked for again"
+        if what == 6:
+            return f"DS4 audio      slot {a}: audio format changed (v40-v45 tests): 0x{c:04X}"
         if what == 4:
             lat = "over 65 ms" if c == 0xFFFF else f"{c} us"
             return f"DS4 link       slot {a}: QoS set up{st}, latency {lat}"
@@ -196,6 +204,15 @@ def describe(code, a, b, c):
         full = f"; {b} fake Wiimote(s) LEFT OUT: the list is full of real controllers" if b else ""
         return f"pairings       {a} controllers paired with the Wii{', updated' if c else ''}{full}"
     if code == 54:
+        if a == 3:
+            why = [n for bit, n in ((1, "not a game's stack"), (2, "a DS4 speaker on"), (4, "no buffers spare"), (8, "no slot")) if (c >> 8) & bit]
+            return (f"stack ACL      1 s: {b >> 8} packets to its own devices, {b & 0xff} reported done early,"
+                    f" {c & 0xff} completed by the dongle, at most {c >> 12} borrowed"
+                    + (f"; not early: {', '.join(why)}" if why else ""))
+        if a == 2:
+            return f"ACL early      the game's stack sends to its own device (handle 0x{b:03X}): its packets reported done at once while the DS4s' {c} buffers are free"
+        if a == 1:
+            return "stack          names the controller \"\" (as libogc does), but a game or channel runs: Nintendo's, all ACL buffers kept"
         return f"libogc stack   homebrew's stack: {b} ACL buffers handed back to it, {c} kept for the DS4s"
     if code == 46:
         return f"  ...          {b} repeats of the events above (not logged)"
@@ -210,7 +227,8 @@ data = open(sys.argv[1] if len(sys.argv) > 1 else "/Volumes/WII/ds4wiibt.log", "
 magic, nxt, now, saves = struct.unpack(">4sIII", data[:16])
 N = (len(data) - 32) // 8
 assert magic == b"DS4L", magic
-print(f"{nxt} events logged, saved {saves} time(s), at {now * 5 / 1000:.2f} s")
+kept = " (marked to keep: a combo save, a sound or a crash)" if saves & 0x80000000 else ""
+print(f"{nxt} events logged, saved {saves & 0x7FFFFFFF} time(s), at {now * 5 / 1000:.2f} s{kept}")
 # Facts kept in the header (DLN_* in dbglog.h); zero in logs from before them
 notes = struct.unpack(">8H", data[16:32])
 if notes[0]:

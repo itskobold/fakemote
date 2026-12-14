@@ -90,17 +90,42 @@ void dbglog_create_file(void)
     os_close(fd);
 }
 
-int dbglog_save(void)
+/* A log worth keeping (the save combo's, a sound's, a crash's) is marked in its
+ * saves count until PairMyDS4 copies it. Routine saves (a DS4 connecting, 20 s
+ * in) don't overwrite one, unless this session wrote it: going back to the
+ * loader to copy a game's log would otherwise lose it. */
+#define DBGLOG_KEPT 0x80000000u
+static bool kept_here;
+
+static bool kept_log_waits(void)
+{
+    static u32 head[8] ATTRIBUTE_ALIGN(32);
+    int fd = os_open(DBGLOG_PATH, IOS_OPEN_READ), n;
+
+    if (fd < 0)
+        return false;
+    n = os_read(fd, head, sizeof(head));
+    os_close(fd);
+    return n >= 16 && head[0] == DBGLOG_MAGIC && (head[3] & DBGLOG_KEPT);
+}
+
+int dbglog_save(bool keep)
 {
     int fd, ret;
 
+    keep |= kept_here;
+    if (!keep && kept_log_waits()) {
+        dbglog(DL_SAVED, 1, 0, 0);
+        return 0;
+    }
+    kept_here = keep;
     if (repeats) {
         put(DL_REPEATS, 0, repeats, 0);
         repeats = 0;
     }
     dlog.magic = DBGLOG_MAGIC;
     dlog.now = ticks;
-    dlog.saves++;
+    dlog.saves = ((dlog.saves & ~DBGLOG_KEPT) + 1) | (keep ? DBGLOG_KEPT : 0);
     os_sync_after_write(&dlog, sizeof(dlog));
     fd = os_open(DBGLOG_PATH, IOS_OPEN_WRITE);
     if (fd < 0)

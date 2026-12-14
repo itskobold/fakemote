@@ -5,10 +5,29 @@
 #include "fake_wiimote_mgr.h"
 #include "hci.h"
 #include "hci_state.h"
+#include "input_device.h"
 #include "injmessage.h"
 #include "dbglog.h"
 #include "syscalls.h"
 #include "utils.h"
+
+/* Whether the title running is a game's or a channel's (not homebrew's) */
+static bool nintendo_title(void)
+{
+    u64 title = current_title_id();
+    u32 lo = (u32)title;
+
+    if (!title || title == NINTENDONT_TITLE || lo == 0xAF1BF516)
+        return false;
+    /* The Homebrew Channel's IDs, which the apps it launches keep */
+    if (lo == 0x4C554C5A || lo == 0x4F484243 || lo == 0x4A4F4449 || lo == 0x48415858)
+        return false;
+    return true;
+}
+
+/* The stack is Nintendo's (a game's or channel's): its own devices may borrow the
+ * DS4s' ACL buffers (bt_ds4_lend_to_stack()) */
+static bool stack_nintendo;
 
 #define MAX_HCI_CONNECTIONS 32
 
@@ -216,16 +235,23 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
         TRANSLATE_CON_HANDLE(HCI_CMD_SNIFF_SUBRATING, hci_sniff_subrating_cp)
     case HCI_CMD_RESET:
         LOG_DEBUG("HCI_CMD_RESET\n");
+        stack_nintendo = false;
         hci_state_reset();
         bt_ds4_platform_flush_stack_queues();
         break;
         TRANSLATE_CON_HANDLE(HCI_CMD_FLUSH, hci_flush_cp)
     case HCI_CMD_WRITE_LOCAL_NAME: {
+        /* (A game's or channel's own title, which homebrew loses when it reloads the IOS at
+         * startup (ES fails) or shares with the Homebrew Channel: Nintendo's stack, even if it
+         * names the controller "". Nintendont's loader, given a title of its own, is libogc.) */
         /* libogc's stack (all versions) names the controller "" right after reading its
          * buffer size; Nintendo's names it. Give libogc's the ACL buffers we kept: it
          * crashes on running out (bt_ds4_stack_is_libogc()). Credits come as completed
          * packets, on a handle no connection has (it adds them all the same). */
-        if (hdr->length && *(u8 *)payload == 0) {
+        stack_nintendo = nintendo_title();
+        if (hdr->length && *(u8 *)payload == 0 && stack_nintendo)
+            dbglog(DL_ACL_LIBOGC, 1, 0, 0);
+        if (hdr->length && *(u8 *)payload == 0 && !stack_nintendo) {
             int give = bt_ds4_stack_is_libogc();
             if (give) {
                 u16 handle = 0x0EFF, num = give;
@@ -234,6 +260,11 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
         }
         break;
     }
+    case HCI_CMD_REJECT_CON:
+        /* The stack turns a device of its own away (a Wii Remote that can't get a slot?):
+         * the log kept, for what led to it */
+        bt_ds4_request_save();
+        break;
     case HCI_CMD_READ_STORED_LINK_KEY: {
         hci_read_stored_link_key_cp *cp = payload;
         /* Save requested info to patch the corresponding Command Complete Event */
@@ -345,6 +376,10 @@ void hci_state_handle_hci_event_from_controller(void *data, u32 length)
         if (ep->status == 0) {
             ret = hci_virt_con_handle_get_virt(le16toh(ep->con_handle), &virt);
             assert(ret);
+            /* A device of the stack's own went (a Wii Remote turned off): the log kept, which
+             * is how its sessions are saved without a DS4's save combo */
+            bt_ds4_request_save();
+            bt_ds4_stack_link_gone(le16toh(ep->con_handle));
             /* Remove the connection handle mapping */
             ret = hci_virt_con_handle_unmap_virt(virt);
             assert(ret);
@@ -477,6 +512,14 @@ void hci_state_handle_acl_data_out_request_from_host(void *data, u32 length, boo
         return;
     }
     hdr->con_handle = htole16(HCI_MK_CON_HANDLE(phys, pb, pc));
+
+    /* A game's stack sends to a device of its own (a Wii Remote: its speaker needs many
+     * packets in the controller): reported done at once while the DS4s' buffers are free */
+    if (bt_ds4_stack_acl_sent(phys, stack_nintendo)) {
+        u16 one = 1;
+        if (inject_hci_event_num_compl_pkts(1, &virt, &one) != IOS_OK)
+            bt_ds4_stack_acl_unsent(phys);
+    }
 
     LOG_DEBUG("    v 0x%x -> p 0x%x\n", virt, phys);
 

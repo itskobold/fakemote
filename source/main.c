@@ -790,7 +790,7 @@ __attribute__((used)) static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmes
             if (dbglog_tick() == 20 * 1000 / 5) {
                 u64 title = current_title_id();
                 if (title != 0x000100014C554C5AULL)
-                    dbglog_save();
+                    dbglog_save(false);
             }
             egc_handle_events();
             input_devices_tick();
@@ -1218,7 +1218,7 @@ void NORETURN __assert_func(const char *file, int line, const char *func, const 
         if (*c == '/')
             base = c + 1;
     dbglog(DL_ASSERT, 0, line, (u8)base[0] << 8 | (u8)(base[0] ? base[1] : 0));
-    dbglog_save();
+    dbglog_save(true);
     svc_write("assertion failed: ");
     svc_write(failedexpr);
     svc_write("\n");

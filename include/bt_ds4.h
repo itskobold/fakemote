@@ -54,6 +54,15 @@ bool bt_ds4_filter_acl_in(const u8 *acl, int len);
  * use. Returns how many to keep from it (0 if no DS4 is listed). */
 int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size);
 int bt_ds4_stack_is_libogc(void);
+/* The stack sent a packet to a device of its own (handle: the controller's; game: a game's
+ * stack, Nintendo's): whether to report it done now (bt_ds4_stack_acl_unsent() if that
+ * can't be done) */
+bool bt_ds4_stack_acl_sent(u16 handle, bool game);
+void bt_ds4_stack_acl_unsent(u16 handle);
+/* A link of the stack's disconnected (handle: the controller's) */
+void bt_ds4_stack_link_gone(u16 handle);
+/* The log saved (and kept) once there's been no sound for a while */
+void bt_ds4_request_save(void);
 
 /* True while one of our own HCI commands is in flight: the software stack's next
  * command must be held back until bt_ds4_platform_release_held_commands() */

@@ -32,7 +32,8 @@ enum {
     DL_FAKE_LEDS,     /* a: fake Wiimote, b: LEDs */
     DL_FAKE_TIMEOUT,  /* the stack didn't answer the connection request (b: 0) or connect
                        * to the discoverable fake Wiimote (b: 1): a: fake Wiimote */
-    DL_SAVED,         /* the log was saved: b: result */
+    DL_SAVED,         /* the log was saved: b: result. a 1: a routine save not
+                       * done: a log to keep waits for PairMyDS4 */
     DL_STALE,         /* data on a connection from before this IOS: b: handle */
     DL_RESET_HOLD,    /* the stack's reset held while the DS4s disconnect */
     DL_INPUT_FULL,    /* an input device not added: a: 0 no free slot, 1 no description;
@@ -64,7 +65,8 @@ enum {
                           * connection (the log is saved): a: slot, b: 0x100 | packets in
                           * flight (| 0x200: the report not all sent), c: free own messages.
                           * b 0: they complete too slowly for the audio (c: the last one's
-                          * ticks), stopped too */
+                          * ticks), stopped too. b 0x400: they complete again, audio goes
+                          * on (c: the stall's ticks) */
     DL_LINK,             /* a Bluetooth DS4's link: a: slot, b: what | status << 8:
                           * 1 packet types changed (c: types), 2 max slots (c),
                           * 3 mode changed (c: mode << 12 | interval in slots) */
@@ -88,7 +90,13 @@ enum {
                           * bytes, 0xFFFF if it overruns its frame */
     DL_STACK_BIG,        /* more data than the stack's read takes, cut: b: size, c: room */
     DL_ACL_LIBOGC,       /* libogc's stack (homebrew) seen: b: ACL buffers handed back to
-                          * it, c: the ones still kept for the DS4s */
+                          * it, c: the ones still kept for the DS4s. a 1: the controller
+                          * named "" under a game's or channel's title: Nintendo's stack.
+                          * a 2: a game's stack's packets to its own devices reported done
+                          * early from now (b: the first's handle, c: the DS4s' buffers)
+                          * a 3: a second of the stack's packets to its own devices: b: sent
+                          * << 8 | reported early, c: most borrowed << 12 | why not early
+                          * << 8 | completed by the controller */
     DL_TITLE,            /* the title ES says runs: a: its type's low byte (0xFF: ES
                           * failed, b: the error; 0xFE: none, Nintendont's IOS), b, c:
                           * its ID's low 32 bits */
@@ -101,7 +109,7 @@ enum {
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 33
+#define FAKEMOTE_VERSION 47
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */
@@ -121,6 +129,6 @@ void dbglog_create_file(void);
  * synchronous, from the OH1 hook (the Share + Options combo): Bluetooth traffic
  * stops for as long as it takes (tens of ms), which a game can notice. It's a
  * diagnostic: save when the problem is on screen, not during play. */
-int dbglog_save(void);
+int dbglog_save(bool keep);
 
 #endif

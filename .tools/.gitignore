@@ -1,0 +1,10 @@
+# The Wii common key (tools/cios_wad.py --common-key): never commit it
+common-key.bin
+*.key
+# Built here
+stripios
+hosttest/test
+hosttest/input_test
+hosttest/sync_test
+hosttest/conf_test
+hosttest/*.dSYM/
