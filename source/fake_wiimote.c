@@ -297,7 +297,8 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
        event to be sent from the Host Controller when the Host Controller
        begins setting up the connection */
     ret = inject_hci_event_command_status(HCI_CMD_ACCEPT_CON);
-    assert(ret == IOS_OK);
+    /* (A failed injection is logged as one: going on beats stopping Bluetooth) */
+    (void)ret;
 
     wiimote->baseband_state = BASEBAND_STATE_COMPLETE;
     wiimote->hci_con_handle = hci_con_handle_virt_alloc();
@@ -310,14 +311,14 @@ void fake_wiimote_handle_hci_cmd_accept_con(fake_wiimote_t *wiimote, u8 role)
 
     if (role == HCI_ROLE_MASTER) {
         ret = inject_hci_event_role_change(&wiimote->bdaddr, HCI_ROLE_MASTER);
-        assert(ret == IOS_OK);
+        (void)ret;
     }
 
     /* In addition, when the Link Manager determines the connection is established,
      * the Host Controllers on both Bluetooth devices that form the connection
      * will send a Connection Complete event to each Host */
     ret = inject_hci_event_con_compl(&wiimote->bdaddr, wiimote->hci_con_handle, 0);
-    assert(ret == IOS_OK);
+    (void)ret;
 
     LOG_DEBUG("Connection complete sent, starting ACL linking!\n");
 }
@@ -862,7 +863,9 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
                 u16 local_cid = generate_l2cap_channel_id();
                 ret = inject_l2cap_connect_req(wiimote->hci_con_handle, L2CAP_PSM_HID_CNTL,
                                                local_cid);
-                assert(ret == IOS_OK);
+                /* Not sent (logged): asked again on the next tick */
+                if (ret != IOS_OK)
+                    return;
                 l2cap_channel_info_setup(&wiimote->psm_hid_cntl_chn, L2CAP_PSM_HID_CNTL, local_cid);
                 LOG_DEBUG("Generated local CID for HID CNTL: 0x%x\n", local_cid);
             } else if (hid_cntl_chn_complete && !wiimote->psm_hid_intr_chn.valid) {
@@ -871,7 +874,9 @@ void fake_wiimote_tick(fake_wiimote_t *wiimote)
                 u16 local_cid = generate_l2cap_channel_id();
                 ret = inject_l2cap_connect_req(wiimote->hci_con_handle, L2CAP_PSM_HID_INTR,
                                                local_cid);
-                assert(ret == IOS_OK);
+                /* Not sent (logged): asked again on the next tick */
+                if (ret != IOS_OK)
+                    return;
                 l2cap_channel_info_setup(&wiimote->psm_hid_intr_chn, L2CAP_PSM_HID_INTR, local_cid);
                 LOG_DEBUG("Generated local CID for HID INTR: 0x%x\n", local_cid);
             } else if (hid_cntl_chn_complete &&

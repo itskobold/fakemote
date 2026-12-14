@@ -115,7 +115,31 @@ static struct input_device_t {
     /* Ticks left being discoverable (see SYNC_WINDOW) */
     u16 sync_ticks;
     u16 save_feedback_ticks;
+    /* The title the extension was last chosen for (see default_extension()) */
+    u64 ext_title;
 } input_devices[MAX_INPUT_DEVS];
+
+/* The extension cycle (L2 + R2 + L3 + R3): Nunchuk, none, Classic Controller */
+static u8 next_extension(u8 ext)
+{
+    return ext == WIIMOTE_EXT_NUNCHUK ? WIIMOTE_EXT_NONE
+           : ext == WIIMOTE_EXT_NONE  ? WIIMOTE_EXT_CLASSIC
+                                      : WIIMOTE_EXT_NUNCHUK;
+}
+
+/* The extension a title starts with: a Classic Controller for Virtual Console titles
+ * (00010001, the first letter the console's: Ocarina of Time takes nothing else), a
+ * Nunchuk otherwise */
+static u8 default_extension(u64 title)
+{
+    static const char vc[] = "FJNLMPQECX";
+
+    if ((title >> 32) == 0x00010001)
+        for (const char *c = vc; *c; c++)
+            if ((u8)(title >> 24) == *c)
+                return WIIMOTE_EXT_CLASSIC;
+    return WIIMOTE_EXT_NUNCHUK;
+}
 
 static bool is_usb_ds4(const egc_input_device_t *device)
 {
@@ -278,6 +302,7 @@ bool input_device_add(egc_input_device_t *device)
              * that's a request to be found too */
             input_devices[i].sync_ticks = device->connection == EGC_CONNECTION_BT ? SYNC_WINDOW : 0;
             input_devices[i].extension = WIIMOTE_EXT_NUNCHUK;
+            input_devices[i].ext_title = 0;
             /* An index into ir_emu_modes[]: start with the touchpad if there is one */
             input_devices[i].ir_emu_mode_idx = 0;
             if (device->desc->num_touch_points == 0)
@@ -292,7 +317,15 @@ bool input_device_add(egc_input_device_t *device)
             input_devices[i].save_feedback_ticks = 0;
 
             if (has_button(device, EGC_GAMEPAD_BUTTON_LEFT_STICK) &&
-                has_button(device, EGC_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+                has_button(device, EGC_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                has_button(device, EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) &&
+                has_button(device, EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1)) {
+                /* L2 + R2 + L3 + R3: hard to press by accident in a game */
+                input_devices[i].switch_mapping_combo =
+                    BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK) |
+                    BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1);
+            } else if (has_button(device, EGC_GAMEPAD_BUTTON_LEFT_STICK) &&
+                       has_button(device, EGC_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
                 input_devices[i].switch_mapping_combo =
                     BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK) | BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER);
             } else {
@@ -341,6 +374,17 @@ void input_device_handle_removed(egc_input_device_t *device, void *userdata)
     input_device->device = NULL;
 }
 
+/* The player LEDs the game set on its fake Wiimote; until it has, the fake
+ * Wiimote's own number's (player 1 for fake Wiimote 0) */
+static int player_leds(const fake_wiimote_t *wiimote)
+{
+    unsigned index = wiimote->bdaddr.b[5] - 0xD0u;
+
+    if (wiimote->status.leds)
+        return wiimote->status.leds;
+    return index < 4 ? 1 << index : 0;
+}
+
 /* Share + Options saves the diagnostic log, on any controller and whether or
  * not it has a fake Wiimote */
 static void check_save_combo(input_device_t *input_device)
@@ -357,7 +401,7 @@ static void check_save_combo(input_device_t *input_device)
     /* Then the player LEDs again */
     if (input_device->save_feedback_ticks && --input_device->save_feedback_ticks == 0 &&
         input_device->assigned_wiimote)
-        input_device_set_leds(input_device, input_device->assigned_wiimote->status.leds);
+        input_device_set_leds(input_device, player_leds(input_device->assigned_wiimote));
 }
 
 void input_devices_tick(void)
@@ -437,14 +481,26 @@ void input_device_host_disconnected(input_device_t *input_device)
 
 int input_device_resume(input_device_t *input_device)
 {
-    /* Connected with its extension (a Nunchuk unless switched) already attached,
-     * as a Wiimote with one plugged in would be */
-    if (input_device->assigned_wiimote)
-        fake_wiimote_set_extension(input_device->assigned_wiimote, input_device->extension);
+    /* Connected with its extension already attached, as a Wiimote with one plugged in
+     * would be: the title's default when the title has changed, else as last switched */
+    u64 title = current_title_id();
+    if (title && title != input_device->ext_title) {
+        input_device->ext_title = title;
+        input_device->extension = default_extension(title);
+    }
+    fake_wiimote_t *wiimote = input_device->assigned_wiimote;
+    int ret;
+
+    if (wiimote)
+        fake_wiimote_set_extension(wiimote, input_device->extension);
     /* egc_input_device_resume() asks the USB backend for the device descriptor */
     if (input_device->device->connection == EGC_CONNECTION_BT)
-        return bt_ds4_resume(input_device->device);
-    return egc_input_device_resume(input_device->device);
+        ret = bt_ds4_resume(input_device->device);
+    else
+        ret = egc_input_device_resume(input_device->device);
+    if (wiimote)
+        input_device_set_leds(input_device, player_leds(wiimote));
+    return ret;
 }
 
 int input_device_suspend(input_device_t *input_device)
@@ -489,9 +545,7 @@ bool input_device_report_input(input_device_t *input_device)
 
     if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_mapping,
                                 input_device->switch_mapping_combo)) {
-        input_device->extension = input_device->extension == WIIMOTE_EXT_NUNCHUK
-                                      ? WIIMOTE_EXT_CLASSIC
-                                      : WIIMOTE_EXT_NUNCHUK;
+        input_device->extension = next_extension(input_device->extension);
         fake_wiimote_set_extension(wiimote, input_device->extension);
         return false;
     } else if (bm_check_switch_mapping(input->gamepad.buttons, &input_device->switch_ir_emu_mode,
@@ -508,7 +562,7 @@ bool input_device_report_input(input_device_t *input_device)
     }
 
     /* The buttons of a combo held to switch modes aren't pressed for the game
-     * (L3 + L1 would press HOME too, for as long as they're held) */
+     * (L3 would press HOME too, for as long as they're held) */
     if (input_device->switch_mapping_combo &&
         (buttons & input_device->switch_mapping_combo) == input_device->switch_mapping_combo)
         buttons &= ~input_device->switch_mapping_combo;
@@ -520,7 +574,7 @@ bool input_device_report_input(input_device_t *input_device)
     if (has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE))
         buttons &= ~BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
 
-    if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
+    if (input_device->extension != WIIMOTE_EXT_CLASSIC) {
         bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons, input_mappings.wiimote_button_map,
                        &wiimote_buttons);
     }

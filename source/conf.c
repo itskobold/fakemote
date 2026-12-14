@@ -114,3 +114,66 @@ int conf_set(u8 *conf, const char *name, const void *buffer, u32 length)
     }
     return len;
 }
+
+/* Is a paired controller's address (as SYSCONF stores it: byte-swapped) one of
+ * the fake Wiimotes? Their index, or -1 */
+static int conf_fake_index(const bdaddr_t *stored, const bdaddr_t *fakes, int num_fakes)
+{
+    bdaddr_t bdaddr;
+
+    baswap(&bdaddr, (bdaddr_t *)stored);
+    for (int i = 0; i < num_fakes; i++)
+        if (bacmp(&bdaddr, &fakes[i]) == 0)
+            return i;
+    return -1;
+}
+
+int conf_pads_place_fakes(struct conf_pads_setting *pads, const bdaddr_t *fakes, int num_fakes,
+                          int *changed)
+{
+    int num = pads->num_registered, kept = 0, missing = 0;
+    u32 seen = 0;
+
+    if (num > CONF_PAD_MAX_REGISTERED)
+        num = CONF_PAD_MAX_REGISTERED;
+    *changed = num != pads->num_registered;
+
+    /* Keep every real controller, and each fake Wiimote once, where they are */
+    for (int i = 0; i < num; i++) {
+        int f = conf_fake_index(&pads->registered[i].bdaddr, fakes, num_fakes);
+        if (f >= 0) {
+            if (seen & (1u << f)) {
+                *changed = 1;
+                continue;
+            }
+            seen |= 1u << f;
+        }
+        if (kept != i)
+            pads->registered[kept] = pads->registered[i];
+        kept++;
+    }
+    for (int i = kept; i < num; i++)
+        memset(&pads->registered[i], 0, sizeof(pads->registered[i]));
+
+    /* Add the missing ones in free places only: never in a real controller's */
+    for (int f = 0; f < num_fakes; f++) {
+        /* Wii memcmps the name with "Nintendo RVL-CNT-01" and size 19 */
+        static const char name[] = "Nintendo RVL-CNT-01 (Fake Wiimote 0)";
+        struct conf_pad_device *dev;
+
+        if (seen & (1u << f))
+            continue;
+        if (kept == CONF_PAD_MAX_REGISTERED) {
+            missing++;
+            continue;
+        }
+        dev = &pads->registered[kept++];
+        baswap(&dev->bdaddr, (bdaddr_t *)&fakes[f]);
+        memset(dev->name, 0, sizeof(dev->name));
+        memcpy(dev->name, name, sizeof(name));
+        dev->name[sizeof(name) - 3] += f;
+        *changed = 1;
+    }
+    pads->num_registered = kept;
+    return missing;
+}

@@ -217,8 +217,23 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
     case HCI_CMD_RESET:
         LOG_DEBUG("HCI_CMD_RESET\n");
         hci_state_reset();
+        bt_ds4_platform_flush_stack_queues();
         break;
         TRANSLATE_CON_HANDLE(HCI_CMD_FLUSH, hci_flush_cp)
+    case HCI_CMD_WRITE_LOCAL_NAME: {
+        /* libogc's stack (all versions) names the controller "" right after reading its
+         * buffer size; Nintendo's names it. Give libogc's the ACL buffers we kept: it
+         * crashes on running out (bt_ds4_stack_is_libogc()). Credits come as completed
+         * packets, on a handle no connection has (it adds them all the same). */
+        if (hdr->length && *(u8 *)payload == 0) {
+            int give = bt_ds4_stack_is_libogc();
+            if (give) {
+                u16 handle = 0x0EFF, num = give;
+                inject_hci_event_num_compl_pkts(1, &handle, &num);
+            }
+        }
+        break;
+    }
     case HCI_CMD_READ_STORED_LINK_KEY: {
         hci_read_stored_link_key_cp *cp = payload;
         /* Save requested info to patch the corresponding Command Complete Event */

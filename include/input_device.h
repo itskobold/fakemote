@@ -18,6 +18,9 @@ typedef struct input_device_ops_t {
 } input_device_ops_t;
 
 void input_devices_init(void);
+
+/* The title the PPC runs (from ES; main.c), 0 if unknown */
+u64 current_title_id(void);
 void input_devices_tick(void);
 
 /** Used by input devices **/

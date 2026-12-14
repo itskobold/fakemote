@@ -19,6 +19,11 @@ SECTIONS {
 		. = ALIGN(4);
 	} > exe
 
+	/* Friivolution's build: the jumps OH1 is patched to (main.c) */
+	.veneers : {
+		KEEP(*(.veneers))
+	} > exe
+
 	.text : {
 		*(.text*)
 		*(.gnu.warning)

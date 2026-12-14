@@ -56,4 +56,12 @@ struct conf_pads_cmp_setting {
 int conf_get(u8 *conf, const char *name, void *buffer, u32 length);
 int conf_set(u8 *conf, const char *name, const void *buffer, u32 length);
 
+/* Puts each fake Wiimote (fakes[]: their addresses) in the Wii's list of
+ * paired controllers once, keeping every real controller: a fake goes only in
+ * a free place, and a duplicate of one is dropped. Returns how many fakes
+ * didn't fit (the list is full of real controllers); *changed is nonzero if
+ * the list changed. */
+int conf_pads_place_fakes(struct conf_pads_setting *pads, const bdaddr_t *fakes, int num_fakes,
+                          int *changed);
+
 #endif

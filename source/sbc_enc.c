@@ -11,9 +11,12 @@
 #define BLOCKS   16
 #define BITPOOL  25
 
-/* 0x9C sync; 16 kHz, 16 blocks, dual channel, SNR, 8 subbands; bitpool */
+/* 0x9C sync; 16 kHz, 16 blocks, joint stereo, SNR, 8 subbands; bitpool */
 #define SBC_SYNCWORD 0x9C
-#define SBC_CONFIG   0x37
+#define SBC_CONFIG   0x3F
+/* Scale factors and bits per channel and subband: [sb * 2 + ch] (the order
+ * the allocation hands out what's left of the bitpool) */
+#define NSF (2 * SUBBANDS)
 
 /* The 8-subband prototype filter C[] of the specification, in Q17 */
 static const s16 proto[80] = {
@@ -62,12 +65,12 @@ static void analyze_block(s16 *x, const s16 *in, s32 *out)
     }
 }
 
-/* Bit allocation, SNR method, for one channel (both are the same) */
+/* Bit allocation, SNR method, both channels sharing the bitpool */
 static int allocate_bits(const u8 *scf, u8 *bits)
 {
     int max_bitneed = 0, bitcount = 0, slicecount = 0, bitslice, sb;
 
-    for (sb = 0; sb < SUBBANDS; sb++)
+    for (sb = 0; sb < NSF; sb++)
         if (scf[sb] > max_bitneed)
             max_bitneed = scf[sb];
 
@@ -76,7 +79,7 @@ static int allocate_bits(const u8 *scf, u8 *bits)
         bitslice--;
         bitcount += slicecount;
         slicecount = 0;
-        for (sb = 0; sb < SUBBANDS; sb++) {
+        for (sb = 0; sb < NSF; sb++) {
             if (scf[sb] > bitslice + 1 && scf[sb] < bitslice + 16)
                 slicecount++;
             else if (scf[sb] == bitslice + 1)
@@ -89,12 +92,12 @@ static int allocate_bits(const u8 *scf, u8 *bits)
         bitslice--;
     }
 
-    for (sb = 0; sb < SUBBANDS; sb++) {
+    for (sb = 0; sb < NSF; sb++) {
         int b = scf[sb] < bitslice + 2 ? 0 : scf[sb] - bitslice;
         bits[sb] = b > 16 ? 16 : b;
     }
 
-    for (sb = 0; bitcount < BITPOOL && sb < SUBBANDS; sb++) {
+    for (sb = 0; bitcount < BITPOOL && sb < NSF; sb++) {
         if (bits[sb] >= 2 && bits[sb] < 16) {
             bits[sb]++;
             bitcount++;
@@ -103,7 +106,7 @@ static int allocate_bits(const u8 *scf, u8 *bits)
             bitcount += 2;
         }
     }
-    for (sb = 0; bitcount < BITPOOL && sb < SUBBANDS; sb++) {
+    for (sb = 0; bitcount < BITPOOL && sb < NSF; sb++) {
         if (bits[sb] < 16) {
             bits[sb]++;
             bitcount++;
@@ -124,7 +127,7 @@ static u8 crc8(u8 crc, const u8 *p, int n)
 
 void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out)
 {
-    u8 scf[SUBBANDS], bits[SUBBANDS];
+    u8 scf[NSF], bits[NSF];
     u8 *p;
     u32 acc = 0;
     int nbits = 0;
@@ -142,9 +145,12 @@ void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out)
             if (v > max)
                 max = v;
         }
-        scf[sb] = 0;
-        while (scf[sb] < 15 && (2 << scf[sb]) < max)
-            scf[sb]++;
+        u8 s = 0;
+        while (s < 15 && (2 << s) < max)
+            s++;
+        /* Joined (all but the last subband): mid, the sound, and side, 0 */
+        scf[sb * 2] = s;
+        scf[sb * 2 + 1] = sb == SUBBANDS - 1 ? s : 0;
     }
     allocate_bits(scf, bits);
 
@@ -152,31 +158,30 @@ void sbc_enc_frame(sbc_enc_t *enc, const s16 *pcm, u8 *out)
     out[0] = SBC_SYNCWORD;
     out[1] = SBC_CONFIG;
     out[2] = BITPOOL;
-    for (int i = 0; i < SUBBANDS / 2; i++)
-        out[4 + i] = out[8 + i] = (scf[2 * i] << 4) | scf[2 * i + 1];
-    out[3] = crc8(crc8(0x0F, out + 1, 2), out + 4, 8);
-
-    /* Quantize: ((sample / 2^(s + 1) + 1) * levels) / 2 */
-    for (int blk = 0; blk < BLOCKS; blk++) {
-        for (int sb = 0; sb < SUBBANDS; sb++) {
-            s32 range = 2 << scf[sb], v = sb_samples[blk][sb];
-            u32 levels = (1u << bits[sb]) - 1;
-            if (v > range)
-                v = range;
-            else if (v < -range)
-                v = -range;
-            sb_samples[blk][sb] = ((u64)(v + range) * levels) >> (scf[sb] + 2);
-        }
+    out[4] = 0xFE; /* join: subbands 0 to 6 */
+    for (int i = 0; i < NSF / 2; i++) {
+        int ch = i / (SUBBANDS / 2), sb = 2 * (i % (SUBBANDS / 2));
+        out[5 + i] = (scf[sb * 2 + ch] << 4) | scf[sb * 2 + 2 + ch];
     }
+    out[3] = crc8(crc8(0x0F, out + 1, 2), out + 4, 9);
 
-    p = out + 12;
+    /* Quantized: ((sample / 2^(s + 1) + 1) * levels) / 2 */
+    p = out + 13;
     for (int blk = 0; blk < BLOCKS; blk++) {
         for (int ch = 0; ch < 2; ch++) {
             for (int sb = 0; sb < SUBBANDS; sb++) {
-                if (!bits[sb])
+                int k = sb * 2 + ch;
+                if (!bits[k])
                     continue;
-                acc = (acc << bits[sb]) | sb_samples[blk][sb];
-                nbits += bits[sb];
+                s32 range = 2 << scf[k];
+                s32 v = ch && sb < SUBBANDS - 1 ? 0 : sb_samples[blk][sb];
+                if (v > range)
+                    v = range;
+                else if (v < -range)
+                    v = -range;
+                v = ((u64)(v + range) * ((1u << bits[k]) - 1)) >> (scf[k] + 2);
+                acc = (acc << bits[k]) | v;
+                nbits += bits[k];
                 while (nbits >= 8) {
                     nbits -= 8;
                     *p++ = acc >> nbits;

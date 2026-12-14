@@ -28,6 +28,9 @@
 #define BT_DS4_LIST_PATH "/shared2/sys/ds4wiibt.dat"
 
 /* Reset all state, forget the list */
+/* Start the audio settings' trials again (bt_ds4.c's audio_cfgs[]): for the
+ * host tests; on the console the next IOS load does */
+void bt_ds4_audio_trials_reset(void);
 void bt_ds4_init(void);
 /* Parse ds4wiibt.dat: [u32 BE count][6-byte MAC, MSB first]..., or a bare 6-byte MAC.
  * Returns the number of listed controllers, or < 0 if the data is not valid. */
@@ -50,6 +53,7 @@ bool bt_ds4_filter_acl_in(const u8 *acl, int len);
  * (Read_Buffer_Size): the software stack must not count on the ones our packets
  * use. Returns how many to keep from it (0 if no DS4 is listed). */
 int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size);
+int bt_ds4_stack_is_libogc(void);
 
 /* True while one of our own HCI commands is in flight: the software stack's next
  * command must be held back until bt_ds4_platform_release_held_commands() */
@@ -89,5 +93,7 @@ int bt_ds4_platform_free_msgs(void);
 void bt_ds4_platform_release_held_commands(void);
 /* Whether the software stack has page scan on (it may be kept on for us) */
 bool bt_ds4_platform_host_page_scan(void);
+/* A software stack's HCI Reset: drop what was queued for the stack before it */
+void bt_ds4_platform_flush_stack_queues(void);
 
 #endif

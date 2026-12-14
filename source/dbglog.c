@@ -11,7 +11,7 @@ static struct {
     u32 next;  /* total events logged: the oldest is at next % DBGLOG_ENTRIES once full */
     u32 now;   /* ticks (5 ms) when saved */
     u32 saves;
-    u32 reserved[4];
+    u16 notes[8]; /* DLN_* */
     struct {
         u16 t; /* 20 ms units */
         u8 code;
@@ -60,9 +60,15 @@ void dbglog(u8 code, u8 a, u16 b, u16 c)
     put(code, a, b, c);
 }
 
-void dbglog_tick(void)
+void dbglog_note(u8 idx, u16 val)
 {
-    ticks++;
+    if (idx < ARRAY_SIZE(dlog.notes))
+        dlog.notes[idx] = val;
+}
+
+u32 dbglog_tick(void)
+{
+    return ++ticks;
 }
 
 void dbglog_create_file(void)

@@ -70,3 +70,15 @@ char *strcpy(char *s1, const char *s2)
         ;
     return s1;
 }
+
+/* The module has no room for a formatting printf (tiny-printf's is 1.5 KB):
+ * the libraries' few messages are written as they are, unformatted. Debug
+ * builds (DEBUG=1, LOG_DEBUG) keep the real one. */
+#if !DEBUG
+#include "syscalls.h"
+int printf(const char *fmt, ...)
+{
+    svc_write(fmt);
+    return 0;
+}
+#endif

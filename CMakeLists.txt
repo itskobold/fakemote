@@ -35,7 +35,7 @@ add_compile_options(
 # The module has a fixed amount of room (see link.ld), so everything is built
 # for size (-Os above)
 
-add_executable(fakemote
+set(FAKEMOTE_SOURCES
     source/start.s
     source/main.c
     source/dbglog.c
@@ -52,40 +52,43 @@ add_executable(fakemote
     source/sbc_enc.c
 )
 
-target_include_directories(fakemote PRIVATE
-    include
-)
-
-target_compile_definitions(fakemote PRIVATE
-    FAKEMOTE_MAJOR=${FAKEMOTE_MAJOR}
-    FAKEMOTE_MINOR=${FAKEMOTE_MINOR}
-    FAKEMOTE_PATCH=${FAKEMOTE_PATCH}
-    FAKEMOTE_HASH=${FAKEMOTE_HASH}
-)
-
-target_link_libraries(fakemote PRIVATE
-    cios-lib
-    gcc
-    embedded-game-controller
-)
-
-target_link_options(fakemote PRIVATE
-    ${ARCH}
-    -nostartfiles
-    -nostdlib
-    -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld,-Map,${CMAKE_PROJECT_NAME}.map
-    -Wl,--gc-sections
-    -Wl,-static
-)
+# FAKEMOTE.app: the d2x module. FAKEMOTE-friiv.app: Friivolution's, for a clean
+# IOS58 (FAKEMOTE_STATIC_HOOKS: OH1 patched in the IOS's WAD, see main.c)
+foreach(VARIANT fakemote fakemote_friiv)
+    add_executable(${VARIANT} ${FAKEMOTE_SOURCES})
+    target_include_directories(${VARIANT} PRIVATE include)
+    target_compile_definitions(${VARIANT} PRIVATE
+        FAKEMOTE_MAJOR=${FAKEMOTE_MAJOR}
+        FAKEMOTE_MINOR=${FAKEMOTE_MINOR}
+        FAKEMOTE_PATCH=${FAKEMOTE_PATCH}
+        FAKEMOTE_HASH=${FAKEMOTE_HASH}
+    )
+    target_link_libraries(${VARIANT} PRIVATE cios-lib gcc embedded-game-controller)
+    target_link_options(${VARIANT} PRIVATE
+        ${ARCH}
+        -nostartfiles
+        -nostdlib
+        -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld,-Map,${VARIANT}.map
+        -Wl,--gc-sections
+        -Wl,-static
+    )
+endforeach()
+target_compile_definitions(fakemote_friiv PRIVATE FAKEMOTE_STATIC_HOOKS=1)
 
 add_custom_target(app ALL
-    DEPENDS ${CMAKE_BINARY_DIR}/FAKEMOTE.app
+    DEPENDS ${CMAKE_BINARY_DIR}/FAKEMOTE.app ${CMAKE_BINARY_DIR}/FAKEMOTE-friiv.app
 )
 
 add_custom_command(
-    DEPENDS ${CMAKE_PROJECT_NAME}
+    DEPENDS fakemote
     OUTPUT ${CMAKE_BINARY_DIR}/FAKEMOTE.app
-    COMMAND ${STRIPIOS} ${CMAKE_PROJECT_NAME}.elf ${CMAKE_BINARY_DIR}/FAKEMOTE.app
+    COMMAND ${STRIPIOS} fakemote.elf ${CMAKE_BINARY_DIR}/FAKEMOTE.app
+)
+
+add_custom_command(
+    DEPENDS fakemote_friiv
+    OUTPUT ${CMAKE_BINARY_DIR}/FAKEMOTE-friiv.app
+    COMMAND ${STRIPIOS} fakemote_friiv.elf ${CMAKE_BINARY_DIR}/FAKEMOTE-friiv.app
 )
 
 # Fixes to embedded-game-controller's USB backend and drivers that aren't

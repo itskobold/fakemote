@@ -14,7 +14,8 @@ enum {
     DL_EVENT,         /* a: event code; b, c: see dbglog.py */
     DL_EVENT_DS4,     /* the same, swallowed as the Bluetooth DS4's */
     DL_INJECT,        /* event injected for the software stack: a: event code */
-    DL_INJECT_FAIL,   /* out of memory for an injected message: b: size */
+    DL_INJECT_FAIL,   /* an injected message lost: a: 0 out of memory, 1 the stack's queue
+                       * full (dropped); b: size */
     DL_PAGE_SCAN,     /* a: Write_Scan_Enable value */
     DL_DS4_CMD,       /* our HCI command sent: b: opcode */
     DL_DS4_UP,        /* HID channels open, input device added: a: connection slot */
@@ -76,10 +77,43 @@ enum {
     DL_SPK_STATS,        /* the speaker went off: a: slot, b: samples lost (the link too
                           * slow), c: the longest wait for a completed packet (ticks) */
     DL_SPK_RATE,         /* the samples' rate measured: a: slot, b: Hz, c: the register's */
+    DL_SPK_WIN,          /* a second of a DS4's sound: a: slot << 7 | 1 << 6 if the setting
+                          * is the one kept | setting (bt_ds4.c's audio_cfgs[]); b: bytes
+                          * completed; c: link-bound ticks / 2 << 8 | input reports / 4.
+                          * c 0xFFFF: the setting kept after the trials, b its bytes/s */
+    DL_SPK_WIN2,         /* the same second (the first few): a: slot, b: our free messages,
+                          * c: ACL packets in flight (averages, x10) */
+    DL_STACK_SIG,        /* an L2CAP signal to (a bit 7 clear) or from the software stack:
+                          * a: | handle; b: code << 8 | ident; c: its first 2 parameter
+                          * bytes, 0xFFFF if it overruns its frame */
+    DL_STACK_BIG,        /* more data than the stack's read takes, cut: b: size, c: room */
+    DL_ACL_LIBOGC,       /* libogc's stack (homebrew) seen: b: ACL buffers handed back to
+                          * it, c: the ones still kept for the DS4s */
+    DL_TITLE,            /* the title ES says runs: a: its type's low byte (0xFF: ES
+                          * failed, b: the error), b, c: its ID's low 32 bits */
+    DL_PAIRS,            /* at boot, the Wii's paired controllers list: a: how many (fake
+                          * Wiimotes included), b: fake Wiimotes that didn't fit (the
+                          * list is full of real controllers), c: changed and saved */
+    DL_ASSERT,           /* an assert failed: the Bluetooth thread stops. b: line, c: the
+                          * first two letters of the source file's name */
+    DL_VERSION,          /* at boot: a: fakemote's version (FAKEMOTE_VERSION) */
 };
 
+/* Bumped with each build put on the card: the log says which one ran */
+#define FAKEMOTE_VERSION 32
+
 void dbglog(u8 code, u8 a, u16 b, u16 c);
-void dbglog_tick(void);
+/* Counts the periodic timer's 5 ms ticks; returns the count */
+u32 dbglog_tick(void);
+/* Facts kept in the log's header, never overwritten by later events */
+enum {
+    DLN_TICKS_MIN, /* the fewest ticks in a second of the dongle's clock (test tone) */
+    DLN_TICKS_MAX, /* the most (200 when the timer is on time) */
+    DLN_TRIAL_SCORE, /* the 5 audio settings' bytes/s while link-bound (0: untried) */
+    DLN_TRIAL_KEPT = DLN_TRIAL_SCORE + 5, /* 0x100 | the setting kept once tried */
+    DLN_COUNT
+};
+void dbglog_note(u8 idx, u16 val);
 /* Called once by main() at start: creates the file if it doesn't exist */
 void dbglog_create_file(void);
 /* Saves the log to the NAND: returns the os_write() result. The write is

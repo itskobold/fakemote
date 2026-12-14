@@ -3,14 +3,15 @@
 
 /*
  * A small SBC encoder, for the DS4's speaker (bt_ds4.c): 16 kHz, 16 blocks,
- * 8 subbands, dual channel with both channels the same (the speaker is mono),
- * SNR allocation, bitpool 25 per channel. Integer only.
+ * 8 subbands, joint stereo with both channels the same (the speaker is mono:
+ * the side channel is silent, and its bits go to the sound), SNR allocation,
+ * bitpool 25. Integer only.
  */
 
 #include "types.h"
 
 #define SBC_FRAME_SAMPLES 128 /* per channel */
-#define SBC_FRAME_LEN     112 /* bytes */
+#define SBC_FRAME_LEN     63 /* bytes */
 
 typedef struct {
     s16 x[80]; /* analysis input history */

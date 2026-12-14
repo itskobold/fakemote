@@ -66,6 +66,12 @@ char *moduleName = "TST";
 
 /* Queue ID created by OH1 that receives ipcmessages from /dev/usb/oh1 */
 int orig_msg_queueid;
+#ifdef FAKEMOTE_STATIC_HOOKS
+/* Friivolution's build: set once init() is done, the hooks pass calls through
+ * until then; OH1's queue is read by the first hooked call (see main()) */
+static volatile bool static_ready;
+static bool queue_known;
+#endif
 
 /* Periodic timer with large period to tick fakedevices to check their state */
 static int periodic_timer_id;
@@ -76,6 +82,29 @@ static int periodic_timer_cookie;
  * injected message heap (ensure_initalized(), from the hooks) and the data of
  * the hand down messages (only used from the hooks) use it. */
 static u8 boot_buffer[CONF_SIZE] ATTRIBUTE_ALIGN(32);
+
+/* The title the PPC runs, from ES (ES_GetTitleID), 0 if ES doesn't say. Asked when a
+ * fake Wiimote connects: the game is identified by then (by the System Menu, or the
+ * loader that launched it). */
+u64 current_title_id(void)
+{
+    static u64 title ATTRIBUTE_ALIGN(32);
+    static ioctlv vec ATTRIBUTE_ALIGN(32);
+    s32 fd = os_open("/dev/es", 0), ret = fd;
+
+    if (fd >= 0) {
+        vec.data = &title;
+        vec.len = sizeof(title);
+        ret = os_ioctlv(fd, 0x20, 0, 1, &vec); /* ES_GetTitleID */
+        os_close(fd);
+    }
+    if (ret < 0) {
+        dbglog(DL_TITLE, 0xFF, ret, 0);
+        return 0;
+    }
+    dbglog(DL_TITLE, title >> 32, title >> 16, title);
+    return title;
+}
 #define usb_intr_hand_down_msg_data    (boot_buffer + INJMESSAGE_HEAP_SIZE)
 #define usb_bulk_in_hand_down_msg_data (usb_intr_hand_down_msg_data + HAND_DOWN_MSG_DATA_SIZE)
 static_assert(INJMESSAGE_HEAP_SIZE % 32 == 0 && HAND_DOWN_MSG_DATA_SIZE % 32 == 0,
@@ -181,15 +210,26 @@ static bool rearm_bulk_in_needed;
 /* Our HCI event read is handed down again as soon as it completes, whether the
  * software stack has a read waiting or not (what it reads is queued for it,
  * copied): the controller's events for the DS4s (its packets completed, which
- * pace the audio) don't wait for the stack. Not while the hand down message
- * itself is queued for the stack (no room for a copy): its data is in use. */
+ * pace the audio) don't wait for the stack. Not until the stack's first read
+ * (configured: its fd and size), nor while the hand down message itself is
+ * queued for the stack. The copies come from the small injected message heap,
+ * which the fake Wiimotes need too: only a few wait at a time (a stack that
+ * stopped reading, between two programs, say), then the hand down message
+ * itself waits, and no more is read until the stack's next read.
+ * ACL data reads stay paced by the stack's: the DS4s' input reports are read
+ * at once anyway (the stack has a read waiting nearly all the time), and a
+ * copy of every Wiimote report would fill that heap. */
+#define MAX_INTR_COPIES 4
 static bool intr_hand_down_configured;
 static bool intr_hand_down_queued;
+static u8 intr_copies; /* queued since the stack's last read */
 
 
 /* Function prototypes */
 
 static int ensure_initalized(void);
+static void log_l2cap_signals(const u8 *acl, int len, u8 dir);
+
 static int handle_bulk_intr_pending_message(ipcmessage *recv_msg, u16 size, ipcmessage **ret_msg,
                                             int ready_queue_id, int pending_queue_id,
                                             ipcmessage *hand_down_msg, bool *hand_down_msg_pending,
@@ -379,6 +419,7 @@ static int handle_oh1_dev_ioctlv(ipcmessage *recv_msg, ipcmessage **ret_msg, u32
             /* This is the ACL datapath from CPU to device (Wiimote) */
             wLength = *(u16 *)vector[1].data;
             data = vector[2].data;
+            log_l2cap_signals(data, wLength, 1);
             hci_state_handle_acl_data_out_request_from_host(data, wLength, fwd_to_usb);
             /* If we don't have to hand it down, we can already ACK it */
             if (!*fwd_to_usb) {
@@ -415,6 +456,25 @@ static int handle_oh1_dev_ioctlv(ipcmessage *recv_msg, ipcmessage **ret_msg, u32
     return ret;
 }
 
+/* L2CAP signals between the software stack and a device (dir 1: from the
+ * stack), logged: what crashes a stack (libogc's, on a Command Reject it
+ * didn't ask for) */
+static void log_l2cap_signals(const u8 *acl, int len, u8 dir)
+{
+    int off = 8, end;
+
+    /* A first fragment (or a whole packet) on the signalling channel */
+    if (len < 12 || (acl[1] & 0x10) || (acl[6] | acl[7] << 8) != 1)
+        return;
+    end = 8 + (acl[4] | acl[5] << 8);
+    for (int n = 0; n < 3 && off + 4 <= MIN2(len, end); n++) {
+        u16 slen = acl[off + 2] | acl[off + 3] << 8;
+        dbglog(DL_STACK_SIG, dir << 7 | (acl[0] & 0x7f), acl[off] << 8 | acl[off + 1],
+               off + 4 + slen > end ? 0xFFFF : acl[off + 4] | acl[off + 5] << 8);
+        off += 4 + slen;
+    }
+}
+
 /* PendingQ / ReadyQ helpers */
 
 static inline void copy_data_to_ipcmessage(ipcmessage *dst, const void *src, u16 len)
@@ -440,6 +500,8 @@ static inline int copy_and_ack_ipcmessage(ipcmessage *pend_msg, void *ready_msg)
 {
     int retval;
     void *ready_data;
+    /* The stack's buffer: no more than that is copied */
+    u32 room = pend_msg->ioctlv.vector[2].len;
 
     if (ready_msg == &usb_intr_hand_down_msg && intr_hand_down_queued) {
         /* (Its data delivered just below: it can go down again) */
@@ -449,6 +511,12 @@ static inline int copy_and_ack_ipcmessage(ipcmessage *pend_msg, void *ready_msg)
     if (is_message_injected(ready_msg)) {
         ready_data = ((injmessage *)ready_msg)->data;
         retval = ((injmessage *)ready_msg)->size;
+        if ((u32)retval > room) {
+            dbglog(DL_STACK_BIG, 0, retval, room);
+            retval = room;
+        }
+        if (pend_msg->ioctlv.command == USBV0_IOCTLV_BLKMSG)
+            log_l2cap_signals(ready_data, retval, 0);
         copy_data_to_ipcmessage(pend_msg, ready_data, retval);
         /* If it was a message we injected ourselves, we have to deallocate it */
         injmessage_free(ready_msg);
@@ -456,8 +524,15 @@ static inline int copy_and_ack_ipcmessage(ipcmessage *pend_msg, void *ready_msg)
         ready_data = ((ipcmessage *)ready_msg)->ioctlv.vector[2].data;
         retval = ((ipcmessage *)ready_msg)->result;
         /* If retval is positive, it contains the data size, an error otherwise */
-        if (retval > 0)
+        if (retval > 0) {
+            if ((u32)retval > room) {
+                dbglog(DL_STACK_BIG, 0, retval, room);
+                retval = room;
+            }
+            if (pend_msg->ioctlv.command == USBV0_IOCTLV_BLKMSG)
+                log_l2cap_signals(ready_data, retval, 0);
             copy_data_to_ipcmessage(pend_msg, ready_data, retval);
+        }
     }
 
     /* Finally, we can ACK the message! */
@@ -472,6 +547,8 @@ static int handle_bulk_intr_pending_message(ipcmessage *pend_msg, u16 size, ipcm
     int ret;
     void *ready_msg;
 
+    if (hand_down_msg == &usb_intr_hand_down_msg)
+        intr_copies = 0;
     /* Fast-path: check if we already have a message ready to be delivered */
     ret = os_message_queue_receive(ready_queue_id, &ready_msg, IOS_MESSAGE_NOBLOCK);
     if (ret == IOS_OK) {
@@ -510,6 +587,13 @@ static int handle_bulk_intr_ready_message(void *ready_msg, int pending_queue_id,
     } else {
         /* Push message to ReadyQ. We store the return value/size to the "result" field */
         ret = os_message_queue_send(ready_queue_id, ready_msg, IOS_MESSAGE_NOBLOCK);
+        /* ReadyQ full: the stack has stopped reading (an app not polling its
+         * Wiimotes). Ours is dropped, and freed: kept, every report after that
+         * leaked until the heap was gone, and then no event could be injected */
+        if (ret != IOS_OK && is_message_injected(ready_msg)) {
+            dbglog(DL_INJECT_FAIL, 1, ((injmessage *)ready_msg)->size, 0);
+            injmessage_free(ready_msg);
+        }
     }
 
     return ret;
@@ -544,6 +628,69 @@ static bool rearm_read(bool *needed, ipcmessage *hand_down_msg, bool *hand_down_
     handle_bulk_intr_pending_message(pend_msg, wLength, ret_msg, ready_queue_id, pending_queue_id,
                                      hand_down_msg, hand_down_msg_pending, &fwd);
     return fwd && *ret_msg != NULL;
+}
+
+/* What our HCI event read got, for the software stack: to its read waiting, or
+ * else a copy queued for its next. Either way ours goes down again at once
+ * (rearm), unless too many copies wait already: then the message itself waits
+ * for the stack's next read. */
+static int deliver_intr_hand_down(int retval)
+{
+    ipcmessage *msg = &usb_intr_hand_down_msg;
+    ipcmessage *pend_msg;
+    void *copy;
+    int ret;
+
+    msg->result = retval;
+    if (os_message_queue_receive(pending_usb_intr_msg_queue_id, (void *)&pend_msg,
+                                 IOS_MESSAGE_NOBLOCK) == IOS_OK) {
+        ret = copy_and_ack_ipcmessage(pend_msg, msg);
+        request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+        return ret;
+    }
+    if (retval <= 0) {
+        /* An error (of a read of ours, the stack's fd closed, say): not the
+         * stack's to see; its next read sets ours up again */
+        intr_hand_down_configured = false;
+        return IOS_OK;
+    }
+    if (intr_copies < MAX_INTR_COPIES &&
+        (copy = injmessage_copy(msg->ioctlv.vector[2].data, retval)) != NULL) {
+        ret = os_message_queue_send(ready_usb_intr_msg_queue_id, copy, IOS_MESSAGE_NOBLOCK);
+        if (ret == IOS_OK) {
+            intr_copies++;
+            request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+            return ret;
+        }
+        injmessage_free(copy);
+    }
+    intr_hand_down_queued = true;
+    return os_message_queue_send(ready_usb_intr_msg_queue_id, msg, IOS_MESSAGE_NOBLOCK);
+}
+
+/* A software stack's HCI Reset: what was queued for it (for the stack before,
+ * or the one before that) is stale. Real data and our injected messages alike
+ * are dropped; the hand down messages, if queued, can go down again. */
+static void flush_ready_queue(int queue_id)
+{
+    void *msg;
+
+    while (os_message_queue_receive(queue_id, &msg, IOS_MESSAGE_NOBLOCK) == IOS_OK) {
+        if (is_message_injected(msg))
+            injmessage_free(msg);
+        else if (msg == &usb_intr_hand_down_msg)
+            intr_hand_down_queued = false;
+    }
+}
+
+void bt_ds4_platform_flush_stack_queues(void)
+{
+    ensure_initalized();
+    flush_ready_queue(ready_usb_intr_msg_queue_id);
+    flush_ready_queue(ready_usb_bulk_in_msg_queue_id);
+    intr_copies = 0;
+    request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
+    request_rearm(&rearm_bulk_in_needed, &rearm_bulk_in_cookie);
 }
 
 /* An ACL packet from the controller */
@@ -595,12 +742,23 @@ static void retry_held_acl(bool give_up)
 
 /* Hooked functions */
 
-static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 flags)
+__attribute__((used)) static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg,
+                                                             u32 flags)
 {
     int ret;
     uintptr_t recv_data;
     ipcmessage *recv_msg;
     bool fwd_to_usb;
+
+#ifdef FAKEMOTE_STATIC_HOOKS
+    if (!static_ready)
+        return os_message_queue_receive(queueid, (void *)ret_msg, flags);
+    /* (We run in OH1's thread here: its data is ours to read) */
+    if (!queue_known) {
+        orig_msg_queueid = *(volatile int *)OH1_DEV_OH1_QUEUEID_ADDR;
+        queue_known = true;
+    }
+#endif
 
     /* We don't care about other queues... */
     if (queueid != orig_msg_queueid)
@@ -617,7 +775,15 @@ static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 fl
             *ret_msg = (ipcmessage *)0xcafef00d;
             break;
         } else if (recv_data == (uintptr_t)&periodic_timer_cookie) {
-            dbglog_tick();
+            /* 20 s in, once: save the log in a game or channel, where a failure
+             * may leave no DS4 to save it (it saves when one connects). Not in
+             * the Homebrew Channel's apps (WiiFlow, PairMyDS4, title LULZ):
+             * those run right after a failing game and would overwrite its log */
+            if (dbglog_tick() == 20 * 1000 / 5) {
+                u64 title = current_title_id();
+                if (title != 0x000100014C554C5AULL)
+                    dbglog_save();
+            }
             egc_handle_events();
             input_devices_tick();
             bt_ds4_tick();
@@ -681,11 +847,17 @@ static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmessage **ret_msg, u32 fl
     return ret;
 }
 
-static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
+__attribute__((used)) static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
 {
     int ret;
     ioctlv *vector;
     void *data = NULL;
+
+#ifdef FAKEMOTE_STATIC_HOOKS
+    /* (Ours only ever go down once the receive hook has run) */
+    if (!static_ready || !queue_known)
+        return os_message_queue_ack(ready_msg, retval);
+#endif
 
     if (ready_msg == &usb_intr_hand_down_msg) {
         usb_intr_hand_down_msg_pending = 0;
@@ -724,38 +896,7 @@ static int OH1_IOS_ResourceReply_hook(ipcmessage *ready_msg, int retval)
             hci_state_handle_hci_event_from_controller(data, retval);
             retry_held_acl(false);
         }
-        ready_msg->result = retval;
-        {
-            /* To the stack's read waiting, or else a copy queued for its
-             * next: either way ours goes down again at once */
-            ipcmessage *pend_msg;
-            void *copy;
-            if (os_message_queue_receive(pending_usb_intr_msg_queue_id, (void *)&pend_msg,
-                                         IOS_MESSAGE_NOBLOCK) == IOS_OK) {
-                ret = copy_and_ack_ipcmessage(pend_msg, ready_msg);
-                request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
-                return ret;
-            }
-            if (retval > 0 && (copy = injmessage_copy(data, retval)) != NULL) {
-                ret = os_message_queue_send(ready_usb_intr_msg_queue_id, copy,
-                                            IOS_MESSAGE_NOBLOCK);
-                if (ret == IOS_OK) {
-                    request_rearm(&rearm_intr_needed, &rearm_intr_cookie);
-                    return ret;
-                }
-                injmessage_free(copy);
-            }
-        }
-        if (retval <= 0) {
-            /* An error (of a read of ours, the stack's fd closed, say): not the
-             * stack's to see; its next read sets ours up again */
-            intr_hand_down_configured = false;
-            return IOS_OK;
-        }
-        /* No room for a copy: this message waits for the stack's next read */
-        intr_hand_down_queued = true;
-        ret = os_message_queue_send(ready_usb_intr_msg_queue_id, ready_msg, IOS_MESSAGE_NOBLOCK);
-        return ret;
+        return deliver_intr_hand_down(retval);
     } else if (ready_msg == &usb_bulk_in_hand_down_msg) {
         usb_bulk_in_hand_down_msg_pending = 0;
         ensure_initalized();
@@ -842,6 +983,46 @@ static int ensure_initalized(void)
     return 0;
 }
 
+#ifdef FAKEMOTE_STATIC_HOOKS
+/* Friivolution's build (FAKEMOTE-friiv.app), for the IOS Friivolution builds
+ * its own from: a clean IOS58 with this module added and OH1 patched in the
+ * WAD itself (tools/friiv_ios.py). There's no d2x mload to patch OH1 for us at
+ * run time, and mload breaks Friivolution's module loading. Each of OH1's two
+ * syscall wrappers is `bx pc; nop; b <syscall>`: the WAD's OH1 branches to
+ * these instead (one ARM word each, in place before OH1 ever runs). They jump
+ * on to the hooks, which pass every call through until init() is done.
+ * "FKMV" after them lets tools/friiv_ios.py find them. */
+asm(".pushsection .veneers, \"ax\", %progbits\n"
+    ".arm\n"
+    ".align 2\n"
+    ".global fakemote_veneers\n"
+    "fakemote_veneers:\n"
+    "    ldr pc, [pc, #-4]\n"
+    "    .word OH1_IOS_ReceiveMessage_hook\n"
+    "    ldr pc, [pc, #-4]\n"
+    "    .word OH1_IOS_ResourceReply_hook\n"
+    "    .ascii \"FKMV\"\n"
+    "    .word 1\n"
+    ".popsection\n");
+
+
+/* Sleeps (our own queue: cios-lib's timer needs its heap) */
+static void sleep_us(u32 us)
+{
+    static u32 queue_data[1] ATTRIBUTE_ALIGN(32);
+    static int queue = -1;
+    u32 msg;
+    int timer;
+
+    if (queue < 0)
+        queue = os_message_queue_create(queue_data, 1);
+    timer = os_create_timer(us, 0, queue, 0x5EE9);
+    if (timer < 0)
+        return;
+    os_message_queue_receive(queue, &msg, 0);
+    os_destroy_timer(timer);
+}
+#else
 static s32 Patch_OH1UsbModule(void)
 {
     u32 addr_recv;
@@ -872,6 +1053,7 @@ static s32 Patch_OH1UsbModule(void)
 
     return 0;
 }
+#endif
 
 static int read_conf(u8 conf_buffer[static 0x4000])
 {
@@ -906,44 +1088,22 @@ static int write_conf(u8 conf_buffer[static 0x4000])
 static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
 {
     static struct conf_pads_setting conf_pads;
-    bdaddr_t bdaddr;
-    int ret;
-    int paired_count;
-    int start, count;
+    const bdaddr_t fakes[2] = { FAKE_WIIMOTE_BDADDR(0), FAKE_WIIMOTE_BDADDR(1) };
+    int ret, missing, changed;
 
     /* Get paired Wiimote configuration */
     ret = conf_get(conf_buffer, "BT.DINF", &conf_pads, sizeof(conf_pads));
     LOG_DEBUG("conf_get(): %d\n", ret);
     if (ret != sizeof(conf_pads))
         return IOS_EINVAL;
-    LOG_DEBUG("  num_registered: %d\n", conf_pads.num_registered);
 
-    /* Check how many "Fake Wiimotes" are paired */
-    paired_count = 0;
-    for (int i = 0; i < conf_pads.num_registered; i++) {
-        LOG_DEBUG("  registered[%d]: \"%s\"\n", i, conf_pads.registered[i].name);
-        /* Check if the bdaddr matches */
-        baswap(&bdaddr, &conf_pads.registered[i].bdaddr);
-        if (bacmp(&bdaddr, &FAKE_WIIMOTE_BDADDR(paired_count)) == 0)
-            paired_count++;
-    }
-    LOG_DEBUG("Found %d paired \"Fake Wiimotes\"\n", paired_count);
-
-    /* Give at least the last two entries (out of 10) for fake Wiimotes */
-    if (paired_count >= 2)
+    /* Games only take Wiimotes the Wii is paired with: the two fake ones get a
+     * free place each. Real controllers are never displaced (this used to take
+     * the last two places, whoever had them) */
+    missing = conf_pads_place_fakes(&conf_pads, fakes, 2, &changed);
+    dbglog(DL_PAIRS, conf_pads.num_registered, missing, changed);
+    if (!changed)
         return 0;
-    count = 2 - paired_count;
-    start = MIN2(conf_pads.num_registered, CONF_PAD_MAX_REGISTERED - 2);
-
-    for (int i = 0; i < count; i++) {
-        /* Copy MAC address */
-        baswap(&conf_pads.registered[start + i].bdaddr, &FAKE_WIIMOTE_BDADDR(i));
-        /* Generate and copy the name:
-         *   Wii memcmps the name with "Nintendo RVL-CNT-01" and size 19 */
-        snprintf(conf_pads.registered[start + i].name, sizeof(conf_pads.registered[start + i].name),
-                 "Nintendo RVL-CNT-01 (Fake Wiimote %d)", i);
-    }
-    conf_pads.num_registered = start + count;
 
     /* Write new paired Wiimote configuration back to the buffer */
     conf_set(conf_buffer, "BT.DINF", &conf_pads, sizeof(conf_pads));
@@ -971,7 +1131,7 @@ static void read_bt_ds4_list(void)
         bt_ds4_load_list(buf, ret);
 }
 
-int main(void)
+static int init(void)
 {
     u8 *conf_buffer = boot_buffer;
     int ret;
@@ -983,6 +1143,14 @@ int main(void)
 
     /* Read SYSCONF */
     ret = read_conf(conf_buffer);
+#ifdef FAKEMOTE_STATIC_HOOKS
+    /* Loaded at boot of a stock IOS58, whose FS may refuse us until
+     * Friivolution opens up the NAND, moments later: tried again for a while */
+    for (int tries = 0; ret != CONF_SIZE && tries < 600; tries++) {
+        sleep_us(50 * 1000);
+        ret = read_conf(conf_buffer);
+    }
+#endif
     if (ret != CONF_SIZE)
         return IOS_EINVAL;
 
@@ -998,12 +1166,22 @@ int main(void)
     read_bt_ds4_list();
 
     dbglog_create_file();
+#ifdef FAKEMOTE_STATIC_HOOKS
+    dbglog(DL_VERSION, FAKEMOTE_VERSION, 1, 0);
+#else
+    dbglog(DL_VERSION, FAKEMOTE_VERSION, 0, 0);
+#endif
 
     /* Patch SYSCONF's BT.DINF */
     ret = patch_conf_bt_dinf(conf_buffer);
     if (ret < 0)
         return ret;
 
+#ifdef FAKEMOTE_STATIC_HOOKS
+    /* The hooks are in OH1 already (the WAD): they take over from here */
+    static_ready = true;
+    return 0;
+#else
     /* System patchers */
     patcher patchers[] = {
         { Patch_OH1UsbModule, 0 },
@@ -1014,12 +1192,28 @@ int main(void)
     LOG_DEBUG("IOS_InitSystem(): %d\n", ret);
 
     return ret;
+#endif
+}
+
+int main(void)
+{
+    int ret = init();
+
+    return ret;
 }
 
 void NORETURN __assert_func(const char *file, int line, const char *func, const char *failedexpr)
 {
-    printf("assertion \"%s\" failed: file \"%s\", line %d%s%s\n", failedexpr, file, line,
-           func ? ", function: " : "", func ? func : "");
+    /* This thread is the stack's Bluetooth: it stops here. Say where, in the log */
+    const char *base = file;
+    for (const char *c = file; *c; c++)
+        if (*c == '/')
+            base = c + 1;
+    dbglog(DL_ASSERT, 0, line, (u8)base[0] << 8 | (u8)(base[0] ? base[1] : 0));
+    dbglog_save();
+    svc_write("assertion failed: ");
+    svc_write(failedexpr);
+    svc_write("\n");
 
     while (1)
         os_thread_yield();

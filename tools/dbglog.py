@@ -43,6 +43,8 @@ def describe(code, a, b, c):
     if code == 4:
         return f"injected       {HCI_EVENTS.get(a, 'event')} 0x{a:02X} for the stack"
     if code == 5:
+        if a == 1:
+            return f"inject dropped the stack's queue is full: {b} bytes dropped (an app not reading)"
         return f"INJECT FAILED  out of memory ({b} bytes)"
     if code == 6:
         return f"page scan      Write_Scan_Enable {a} ({'page scan on' if a & 2 else 'page scan OFF'})"
@@ -147,25 +149,75 @@ def describe(code, a, b, c):
             return f"DS4 link       slot {a}: packet types 0x{c:04X}{st}"
         if what == 2:
             return f"DS4 link       slot {a}: max slots {c}"
+        if what == 4:
+            lat = "over 65 ms" if c == 0xFFFF else f"{c} us"
+            return f"DS4 link       slot {a}: QoS set up{st}, latency {lat}"
         mode = {0: "active", 1: "hold", 2: "SNIFF", 3: "park"}.get(c >> 12, c >> 12)
         return f"DS4 link       slot {a}: {mode} mode, interval {(c & 0xfff) * 0.625:.1f} ms{st}"
+    if code in (50, 51):
+        if code == 51:
+            return (f"DS4 audio      slot {a}: averages over that second: {b / 10:.1f} free messages,"
+                    f" {c / 10:.1f} ACL packets in flight")
+        slot, kept, cfg = a >> 7, (a >> 6) & 1, a & 0x3f
+        poll, frag = cfgs[cfg] if cfg < len(cfgs) else ("?", "?")
+        name = f"setting {cfg} (up to {poll} in the controller, ACL packets of {frag} bytes)"
+        if c == 0xFFFF:
+            return f"DS4 audio      slot {slot}: trials done: KEEPING {name}, {b} bytes/s"
+        return (f"DS4 audio      slot {slot}: 1 s: {b} bytes/s completed, link-bound {c >> 8}%"
+                f" of it, {(c & 0xff) * 4} input reports; {name}{' (kept)' if kept else ''}")
     if code == 49:
         return f"DS4 audio      slot {a}: samples arrive at {b} Hz (the rate register says {c} Hz)"
     if code == 48:
         return f"DS4 audio      slot {a}: {b} samples lost (link too slow), longest wait for a packet {c * 5} ms"
     if code == 47:
         return f"DS4 audio      slot {a}: first report completed, {b * 5} ms after it was started"
+    if code == 52:
+        sig = {1: "COMMAND REJECT", 2: "Connection_Request", 3: "Connection_Response",
+               4: "Configure_Request", 5: "Configure_Response", 6: "Disconnection_Request",
+               7: "Disconnection_Response", 8: "Echo_Request", 9: "Echo_Response",
+               10: "Information_Request", 11: "Information_Response"}.get(b >> 8, f"code 0x{b >> 8:02X}")
+        way = "stack ->" if a & 0x80 else "-> stack"
+        par = "OVERRUNS ITS FRAME" if c == 0xFFFF else f"first parameter 0x{c:04X}"
+        return f"L2CAP signal   {way} handle 0x{a & 0x7F:03X}: {sig}, ident {b & 0xFF}, {par}"
+    if code == 53:
+        return f"TOO BIG        {b} bytes for the stack's read of {c}: cut"
+    if code == 55:
+        if a == 0xFF:
+            return f"title          ES didn't say which title runs (error {b - 0x10000 if b & 0x8000 else b})"
+        name = bytes([b >> 8, b & 0xFF, c >> 8, c & 0xFF]).decode("ascii", "replace")
+        return f"title          the title running is 0001{a:04X}-{name}"
+    if code == 58:
+        return f"fakemote v{a} started" + (" (Friivolution's build: hooks patched into the IOS)" if b == 1 else "")
+    if code == 57:
+        return f"ASSERT FAILED  line {b} of {chr(c >> 8)}{chr(c & 0xFF)}*.c: Bluetooth stops here"
+    if code == 56:
+        full = f"; {b} fake Wiimote(s) LEFT OUT: the list is full of real controllers" if b else ""
+        return f"pairings       {a} controllers paired with the Wii{', updated' if c else ''}{full}"
+    if code == 54:
+        return f"libogc stack   homebrew's stack: {b} ACL buffers handed back to it, {c} kept for the DS4s"
     if code == 46:
         return f"  ...          {b} repeats of the events above (not logged)"
     if code == 45:
         return f"NO CONNECTION  stack command {op(b)} for handle 0x{c:03X}: refused (Unknown Connection ID)"
     return f"code {code} a={a} b=0x{b:04X} c=0x{c:04X}"
 
+# bt_ds4.c's audio_cfgs[]: (ACL packets in the controller at most, ACL packet bytes)
+cfgs = [(5, 83), (7, 83), (6, 83), (4, 83), (7, 117)]
+
 data = open(sys.argv[1] if len(sys.argv) > 1 else "/Volumes/WII/ds4wiibt.log", "rb").read()
 magic, nxt, now, saves = struct.unpack(">4sIII", data[:16])
 N = (len(data) - 32) // 8
 assert magic == b"DS4L", magic
 print(f"{nxt} events logged, saved {saves} time(s), at {now * 5 / 1000:.2f} s")
+# Facts kept in the header (DLN_* in dbglog.h); zero in logs from before them
+notes = struct.unpack(">8H", data[16:32])
+if notes[0]:
+    print(f"timer ticks in a second of the dongle's clock (test tone): {notes[0]} to {notes[1]} (200 if on time)")
+if any(notes[2:8]):
+    for i, (poll, frag) in enumerate(cfgs):
+        sc = f"{notes[2 + i]} bytes/s" if notes[2 + i] else "not tried"
+        print(f"  audio setting {i} (up to {poll} in the controller, ACL packets of {frag} bytes): {sc}")
+    print(f"  kept: setting {notes[7] & 0xFF}" if notes[7] else "  trials not finished")
 first = max(0, nxt - N)
 # Times are 16-bit, in 20 ms units: they wrap every 21.8 minutes. Count back
 # from when the log was saved (now, 32-bit, 5 ms ticks).
