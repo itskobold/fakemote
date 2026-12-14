@@ -155,8 +155,6 @@ def describe(code, a, b, c):
             return f"DS4 link       slot {a}: max slots {c}"
         if what == 5:
             return f"DS4 reports    slot {a}: SHORT input reports after full ones (no touchpad, no motion): full ones asked for again"
-        if what == 7:
-            return f"DS4 reports    slot {a}: first full input report, {c * 5} ms after connecting (sound waits 1.5 s more)"
         if what == 6:
             return f"DS4 audio      slot {a}: audio format changed (v40-v45 tests): 0x{c:04X}"
         if what == 4:
@@ -207,7 +205,7 @@ def describe(code, a, b, c):
         return f"pairings       {a} controllers paired with the Wii{', updated' if c else ''}{full}"
     if code == 54:
         if a == 3:
-            why = [n for bit, n in ((1, "not a game's stack"), (2, "a DS4 speaker on"), (4, "no buffers spare"), (8, "no slot")) if (c >> 8) & bit]
+            why = [n for bit, n in ((1, "not a game's stack"), (2, "a DS4 playing sound (2 at most)"), (4, "no buffers spare"), (8, "no slot")) if (c >> 8) & bit]
             return (f"stack ACL      1 s: {b >> 8} packets to its own devices, {b & 0xff} reported done early,"
                     f" {c & 0xff} completed by the dongle, at most {c >> 12} borrowed"
                     + (f"; not early: {', '.join(why)}" if why else ""))

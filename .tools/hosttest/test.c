@@ -589,6 +589,8 @@ int main(void)
         int at[3], n = 0, o = outputs;
         for (int t = 1; t <= 400; t++) {
             tick();
+            if (t % 4 == 0) /* (it goes on reporting) */
+                input(rep, full_report(rep, 0x80, 0x80, 0x08, 0x10 | 0x20, 0));
             run();
             if (outputs != o && n < 3)
                 at[n++] = t;
@@ -651,9 +653,10 @@ int main(void)
     run();
     for (int i = 0; i < 3; i++) { bt_ds4_tick(); run(); }
     CHECK(last_output[7] == 0xFF, "the latest state is sent once packets complete");
-    CHECK(bt_ds4_reserve_acl_buffers(8, 339) == 6 && bt_ds4_reserve_acl_buffers(10, 339) == 8 &&
-          bt_ds4_reserve_acl_buffers(3, 339) == 1 && bt_ds4_reserve_acl_buffers(255, 339) == 17,
-          "controller ACL buffers kept: all but 2 (half at least), at most 17");
+    CHECK(bt_ds4_reserve_acl_buffers(8, 339) == 4 && bt_ds4_reserve_acl_buffers(10, 339) == 6 &&
+          bt_ds4_reserve_acl_buffers(14, 339) == 8 && bt_ds4_reserve_acl_buffers(3, 339) == 1 &&
+          bt_ds4_reserve_acl_buffers(255, 339) == 17,
+          "controller ACL buffers kept: three fifths (a Wii's 10: 6, the stack 4), at most 17");
     bt_ds4_reserve_acl_buffers(3, 339); /* 1 kept: one packet of ours in flight at most */
     before = n_acl;
     for (int i = 0; i < 10; i++) dev->driver->set_rumble(dev, i & 1);
@@ -665,7 +668,7 @@ int main(void)
 
     /* the game's stack's own packets, reported done early while our buffers are free */
     {
-        bt_ds4_reserve_acl_buffers(10, 339); /* 8 kept */
+        bt_ds4_reserve_acl_buffers(14, 339); /* 8 kept */
         run();
         for (int i = 0; i < 3; i++) { bt_ds4_tick(); run(); }
         int ok = 0;
@@ -687,12 +690,13 @@ int main(void)
         run();
         bt_ds4_speaker_enable(dev, true);
         run();
-        CHECK(!bt_ds4_stack_acl_sent(0x0050, true), "none while the DS4 plays sound");
+        CHECK(bt_ds4_stack_acl_sent(0x0050, true), "the DS4's speaker on, but no sound: early still");
+        bt_ds4_stack_link_gone(0x0050);
         log_st_b = -1;
         for (int i = 0; i < 200; i++) bt_ds4_tick();
-        CHECK(log_st_b >= 0 && (log_st_b >> 8) == 10 && (log_st_b & 0xff) == 7 && (log_st_c & 0xff) == 8 &&
-              ((log_st_c >> 8) & 0xf) == (1 | 2 | 4) && (log_st_c >> 12) == 6,
-              "logged each second: 10 sent, 7 early, 8 completed, the most borrowed 6, why not (0x%x 0x%x)",
+        CHECK(log_st_b >= 0 && (log_st_b >> 8) == 10 && (log_st_b & 0xff) == 8 && (log_st_c & 0xff) == 8 &&
+              ((log_st_c >> 8) & 0xf) == (1 | 4) && (log_st_c >> 12) == 6,
+              "logged each second: 10 sent, 8 early, 8 completed, the most borrowed 6, why not (0x%x 0x%x)",
               log_st_b, log_st_c);
         SPK_OFF(dev);
         for (int i = 0; i < 150; i++) bt_ds4_tick();
@@ -887,13 +891,17 @@ int main(void)
     {
         s16 s[40];
         for (int k = 0; k < 40; k++) s[k] = (k & 1) ? 5000 : -5000;
-        int a = audio_reports, saves0 = log_saves;
+        int a = audio_reports, saves0 = log_saves, st0 = log_stuck;
         for (int i = 0; i < 120; i++) {
             bt_ds4_speaker_data(dev, s, 40, 3000);
             bt_ds4_tick();
+            if (i % 4 == 0) { /* (it goes on reporting) */
+                u8 rp[79];
+                input(rp, full_report(rp, 0x80, 0x80, 0x08, 0, 0));
+            }
             pump(); /* sent, never completed */
         }
-        CHECK(log_stuck == 1 && log_saves == saves0 && audio_reports <= a + 3,
+        CHECK(log_stuck == st0 + 1 && log_saves == saves0 && audio_reports <= a + 3,
               "audio packets not completing: audio stops after 500 ms, logged, not saved while sound plays (%d sent, stuck %d saves %d slow %d)",
               audio_reports - a, log_stuck, log_saves - saves0, log_slow);
         for (int i = 0; i < 200; i++) { bt_ds4_tick(); run(); }
@@ -1147,7 +1155,7 @@ int main(void)
     printf("samples streamed at twice the rate register's\n");
     {
         connect_sdp_first(bd1, 0x37);
-        bt_ds4_reserve_acl_buffers(10, 339);
+        bt_ds4_reserve_acl_buffers(14, 339); /* 8 kept, the stack 6 */
         bt_ds4_speaker_enable(dev, true);
         run();
         log_rate = -1;
@@ -1356,7 +1364,47 @@ int main(void)
         for (int i = 0; i < 40; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
         CHECK(audio_reports > a && audio_reports - a <= 16 && log_dropped <= 0,
               "1.5 s after it: the sound plays, the samples from before not (%d reports)", audio_reports - a);
+        /* a Wii Remote beside it: its packets reported early, 2 at most while the DS4 plays
+         * sound, more once it's been quiet 200 ms */
+        int e = 0;
+        while (e < 10 && bt_ds4_stack_acl_sent(0x0050, true)) e++;
+        CHECK(e == 2, "while the DS4 plays sound: 2 early at most (%d)", e);
+        /* refused while the stack has buffers of its own (6), till one would take its last */
+        int refused = 1;
+        while (refused < 20 && !bt_ds4_stack_acl_sent(0x0050, true)) refused++;
+        CHECK(refused == 5, "the stack's last buffer taken: early all the same, it could send nothing else (%d refused)",
+              refused);
+        CHECK(bt_ds4_stack_acl_sent(0x0050, true), "and the next: one of its buffers always free");
+        u8 nc[5] = { 1, 0x50, 0, 9, 0 };
+        u8 ev_out[8];
+        int r = event(0x13, nc, 5, ev_out);
+        CHECK(r == 7 && rd16(ev_out + 5) == 5,
+              "the controller reports the 9 done: the 5 not early reach the stack (%d)", r > 0 ? rd16(ev_out + 5) : -1);
+        CHECK(bt_ds4_stack_acl_sent(0x0050, true) && bt_ds4_stack_acl_sent(0x0050, true) &&
+                  !bt_ds4_stack_acl_sent(0x0050, true),
+              "none in the controller: 2 early again, then the cap");
+        bt_ds4_stack_link_gone(0x0050);
+        for (int i = 0; i < 60; i++) { bt_ds4_tick(); run(); }
+        e = 0;
+        while (e < 10 && bt_ds4_stack_acl_sent(0x0050, true)) e++;
+        CHECK(e > 2, "its sound over 200 ms ago: more (%d)", e);
+        bt_ds4_stack_link_gone(0x0050);
         SPK_OFF(dev);
+        for (int i = 0; i < 40; i++) { bt_ds4_tick(); run(); }
+        input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));
+        run();
+        int o = outputs;
+        for (int i = 0; i < 99; i++) { bt_ds4_tick(); run(); }
+        CHECK(outputs == o, "no input for 0.5 s less a tick: nothing sent");
+        bt_ds4_tick(); run();
+        CHECK(outputs == o + 1, "half a second: the output report again, to wake it");
+        o = outputs;
+        for (int i = 0; i < 200; i++) {
+            bt_ds4_tick();
+            if (i % 4 == 0) input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));
+            run();
+        }
+        CHECK(outputs == o, "reporting again: no more (%d)", outputs - o);
         discon_compl(0x3A);
     }
 

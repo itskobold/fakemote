@@ -55,15 +55,19 @@ static inline void fake_wiimote_mgr_send_event_number_of_completed_packets(void)
             compl_pkts[num_con_handles] = fake_wiimotes[i].num_completed_acl_data_packets;
             /* Accumulate completed packets count */
             total += fake_wiimotes[i].num_completed_acl_data_packets;
-            /* Reset count */
-            fake_wiimotes[i].num_completed_acl_data_packets = 0;
             num_con_handles++;
         }
     }
 
-    /* No completed packets, no event */
-    if (total > 0)
-        inject_hci_event_num_compl_pkts(num_con_handles, con_handles, compl_pkts);
+    /* No completed packets, no event. Counts reset only once the event is on its way
+     * (if not, the stack's buffers for them would be lost to it for good: the next tick
+     * tries again) */
+    if (total == 0 || inject_hci_event_num_compl_pkts(num_con_handles, con_handles, compl_pkts) != IOS_OK)
+        return;
+    for (int i = 0; i < MAX_FAKE_WIIMOTES; i++) {
+        if (fake_wiimote_is_connected(&fake_wiimotes[i]))
+            fake_wiimotes[i].num_completed_acl_data_packets = 0;
+    }
 }
 
 static inline void fake_wiimote_mgr_check_assign_input_devices(void)
@@ -386,7 +390,9 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
         if (does_hci_con_handle_belong_to_fake_wiimote(con_handle)) {
             ret = inject_hci_event_command_status(HCI_CMD_SNIFF_MODE);
             assert(ret == IOS_OK);
-            ret = inject_hci_event_mode_change(con_handle, 0x02 /* sniff mode */, cp->max_interval);
+            /* (The interval as it came, little-endian: it was sent byte-swapped) */
+            ret = inject_hci_event_mode_change(con_handle, 0x02 /* sniff mode */,
+                                               le16toh(cp->max_interval));
             assert(ret == IOS_OK);
             handled = true;
         }
@@ -403,16 +409,6 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
             ret = inject_hci_event_command_status(HCI_CMD_EXIT_SNIFF_MODE);
             assert(ret == IOS_OK);
             ret = inject_hci_event_mode_change(con_handle, 0x00 /* active mode */, 0);
-            assert(ret == IOS_OK);
-            handled = true;
-        }
-        break;
-    }
-    case HCI_CMD_WRITE_LINK_POLICY_SETTINGS: {
-        hci_write_link_policy_settings_cp *cp = payload;
-        con_handle = le16toh(cp->con_handle);
-        if (does_hci_con_handle_belong_to_fake_wiimote(con_handle)) {
-            ret = inject_hci_event_command_status(HCI_CMD_WRITE_LINK_POLICY_SETTINGS);
             assert(ret == IOS_OK);
             handled = true;
         }
@@ -454,6 +450,10 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
     case HCI_CMD_HOST_NUM_COMPL_PKTS:
         /* TODO: Is this command ever sent actually? */
         break;
+    /* Both answered as a controller does: Command Complete, the status and the handle.
+     * (Write_Link_Policy_Settings had a Command Status, which a controller never sends
+     * for it: the stack's command was never complete) */
+    case HCI_CMD_WRITE_LINK_POLICY_SETTINGS:
     case HCI_CMD_WRITE_LINK_SUPERVISION_TIMEOUT: {
         hci_write_link_supervision_timeout_cp *cp = payload;
         con_handle = le16toh(cp->con_handle);
@@ -461,8 +461,7 @@ bool fake_wiimote_mgr_handle_hci_cmd_from_host(const hci_cmd_hdr_t *hdr)
             hci_write_link_supervision_timeout_rp reply;
             reply.status = 0;
             reply.con_handle = cp->con_handle;
-            ret = inject_hci_event_command_compl(HCI_CMD_WRITE_LINK_SUPERVISION_TIMEOUT, &reply,
-                                                 sizeof(reply));
+            ret = inject_hci_event_command_compl(opcode, &reply, sizeof(reply));
             assert(ret == IOS_OK);
             handled = true;
         }
