@@ -182,6 +182,8 @@ def describe(code, a, b, c):
     if code == 53:
         return f"TOO BIG        {b} bytes for the stack's read of {c}: cut"
     if code == 55:
+        if a == 0xFE:
+            return "title          none, on Nintendont's IOS: GameCube games (Classic Controller)"
         if a == 0xFF:
             return f"title          ES didn't say which title runs (error {b - 0x10000 if b & 0x8000 else b})"
         name = bytes([b >> 8, b & 0xFF, c >> 8, c & 0xFF]).decode("ascii", "replace")

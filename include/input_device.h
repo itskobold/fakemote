@@ -21,6 +21,12 @@ void input_devices_init(void);
 
 /* The title the PPC runs (from ES; main.c), 0 if unknown */
 u64 current_title_id(void);
+
+/* Nintendont boots slot 200's IOS (fakemote's Friivolution build) with this
+ * revision (Nintendont's common/include/IOSBase.h); current_title_id() then
+ * says NINTENDONT_TITLE, which starts with a Classic Controller */
+#define NINTENDONT_IOS_REVISION 0x4E44
+#define NINTENDONT_TITLE        0x000100004E494E54ULL /* "NINT" */
 void input_devices_tick(void);
 
 /** Used by input devices **/

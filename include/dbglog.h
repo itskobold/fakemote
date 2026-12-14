@@ -90,7 +90,8 @@ enum {
     DL_ACL_LIBOGC,       /* libogc's stack (homebrew) seen: b: ACL buffers handed back to
                           * it, c: the ones still kept for the DS4s */
     DL_TITLE,            /* the title ES says runs: a: its type's low byte (0xFF: ES
-                          * failed, b: the error), b, c: its ID's low 32 bits */
+                          * failed, b: the error; 0xFE: none, Nintendont's IOS), b, c:
+                          * its ID's low 32 bits */
     DL_PAIRS,            /* at boot, the Wii's paired controllers list: a: how many (fake
                           * Wiimotes included), b: fake Wiimotes that didn't fit (the
                           * list is full of real controllers), c: changed and saved */
@@ -100,7 +101,7 @@ enum {
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 32
+#define FAKEMOTE_VERSION 33
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */

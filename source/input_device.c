@@ -128,12 +128,15 @@ static u8 next_extension(u8 ext)
 }
 
 /* The extension a title starts with: a Classic Controller for Virtual Console titles
- * (00010001, the first letter the console's: Ocarina of Time takes nothing else), a
- * Nunchuk otherwise */
+ * (00010001, the first letter the console's: Ocarina of Time takes nothing else) and
+ * Nintendont, a Nunchuk otherwise */
 static u8 default_extension(u64 title)
 {
     static const char vc[] = "FJNLMPQECX";
 
+    /* GameCube games: Nintendont maps the Classic Controller to the pad */
+    if (title == NINTENDONT_TITLE)
+        return WIIMOTE_EXT_CLASSIC;
     if ((title >> 32) == 0x00010001)
         for (const char *c = vc; *c; c++)
             if ((u8)(title >> 24) == *c)

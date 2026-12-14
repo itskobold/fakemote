@@ -41,6 +41,20 @@ _A Wii cIOS module that fakes Wiimotes from the input of USB game controllers._
       ```
 4) Run d2x cIOS Installer and install the cIOS
 
+### Friivolution and Nintendont (slot 200)
+Both build their IOS from a stock IOS58 kernel, and d2x's `mload` breaks Friivolution's
+module loading. They use a second IOS instead: IOS58 with fakemote's second build
+(`FAKEMOTE-friiv.app`, built with `FAKEMOTE.app`) added, and OH1 patched in the WAD
+itself to call it. No `mload` is needed. Build it from a clean IOS58 WAD and install it to
+slot 200 with a WAD manager that accepts fakesigned WADs:
+```
+tools/friiv_ios.py IOS58-64-v6175.wad build/Release/FAKEMOTE-friiv.app --slot 200 --out IOS200-friivolution-fakemote.wad
+```
+The [Friivolution](https://github.com/itskobold/friivolution_fork) and
+[Nintendont](https://github.com/itskobold/Nintendont) forks use slot 200 when it's
+installed. Under Nintendont, a controller starts with the Classic Controller. Known
+limitation: a Bluetooth DS4 doesn't control GameCube games in Nintendont yet.
+
 ## Usage
 - You can install [Priiloader](https://wii.hacks.guide/priiloader.html) and change the IOS slot to use when running System Menu and disc games:
    - [Enter Priiloader Menu](https://wii.hacks.guide/priiloader.html#section-iii---entering-priiloader) > Settings > Use System Menu IOS (off) > IOS to use for SM (System Menu)

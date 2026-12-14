@@ -100,6 +100,14 @@ u64 current_title_id(void)
     }
     if (ret < 0) {
         dbglog(DL_TITLE, 0xFF, ret, 0);
+#ifdef FAKEMOTE_STATIC_HOOKS
+        /* No title, and the IOS was booted with Nintendont's revision (its
+         * common/include/IOSBase.h): GameCube games, under Nintendont */
+        if ((os_kernel_get_version() & 0xFFFF) == NINTENDONT_IOS_REVISION) {
+            dbglog(DL_TITLE, 0xFE, 0, 0);
+            return NINTENDONT_TITLE;
+        }
+#endif
         return 0;
     }
     dbglog(DL_TITLE, title >> 32, title >> 16, title);
