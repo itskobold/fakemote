@@ -25,10 +25,6 @@ static bool nintendo_title(void)
     return true;
 }
 
-/* The stack is Nintendo's (a game's or channel's): its own devices may borrow the
- * DS4s' ACL buffers (bt_ds4_lend_to_stack()) */
-static bool stack_nintendo;
-
 #define MAX_HCI_CONNECTIONS 32
 
 /* Snooped HCI state (requested by SW BT stack) */
@@ -235,7 +231,6 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
         TRANSLATE_CON_HANDLE(HCI_CMD_SNIFF_SUBRATING, hci_sniff_subrating_cp)
     case HCI_CMD_RESET:
         LOG_DEBUG("HCI_CMD_RESET\n");
-        stack_nintendo = false;
         hci_state_reset();
         bt_ds4_platform_flush_stack_queues();
         break;
@@ -245,19 +240,9 @@ void hci_state_handle_hci_cmd_from_host(void *data, u32 length, bool *fwd_to_usb
          * startup (ES fails) or shares with the Homebrew Channel: Nintendo's stack, even if it
          * names the controller "". Nintendont's loader, given a title of its own, is libogc.) */
         /* libogc's stack (all versions) names the controller "" right after reading its
-         * buffer size; Nintendo's names it. Give libogc's the ACL buffers we kept: it
-         * crashes on running out (bt_ds4_stack_is_libogc()). Credits come as completed
-         * packets, on a handle no connection has (it adds them all the same). */
-        stack_nintendo = nintendo_title();
-        if (hdr->length && *(u8 *)payload == 0 && stack_nintendo)
-            dbglog(DL_ACL_LIBOGC, 1, 0, 0);
-        if (hdr->length && *(u8 *)payload == 0 && !stack_nintendo) {
-            int give = bt_ds4_stack_is_libogc();
-            if (give) {
-                u16 handle = 0x0EFF, num = give;
-                inject_hci_event_num_compl_pkts(1, &handle, &num);
-            }
-        }
+         * buffer size; Nintendo's names it (logged) */
+        if (hdr->length && *(u8 *)payload == 0)
+            dbglog(DL_ACL_LIBOGC, !nintendo_title(), 0, 0);
         break;
     }
     case HCI_CMD_REJECT_CON:
@@ -402,16 +387,12 @@ void hci_state_handle_hci_event_from_controller(void *data, u32 length)
         u16 opcode = le16toh(ep->opcode);
         if (opcode == HCI_CMD_READ_BUFFER_SIZE) {
             hci_read_buffer_size_rp *rp = (void *)((u8 *)ep + sizeof(*ep));
-            /* Our packets to the Bluetooth DS4s use the controller's ACL buffers
-             * too: the stack mustn't count on those */
+            /* The stack is told of them all; our packets to the Bluetooth DS4s use
+             * them too (bt_ds4_stack_acl_room()) */
             if (rp->status == 0) {
                 u16 num = le16toh(rp->num_acl_pkts);
-                int kept = bt_ds4_reserve_acl_buffers(num, le16toh(rp->max_acl_size));
-                dbglog(DL_ACL_RESERVED, 0, num - kept, kept);
-                if (kept) {
-                    rp->num_acl_pkts = htole16(num - kept);
-                    os_sync_after_write(rp, sizeof(*rp));
-                }
+                int ours = bt_ds4_reserve_acl_buffers(num, le16toh(rp->max_acl_size));
+                dbglog(DL_ACL_RESERVED, 0, num, ours);
             }
         } else if (opcode == HCI_CMD_READ_STORED_LINK_KEY) {
             hci_read_stored_link_key_rp *rp = (void *)((u8 *)ep + sizeof(*ep));
@@ -512,14 +493,6 @@ void hci_state_handle_acl_data_out_request_from_host(void *data, u32 length, boo
         return;
     }
     hdr->con_handle = htole16(HCI_MK_CON_HANDLE(phys, pb, pc));
-
-    /* A game's stack sends to a device of its own (a Wii Remote: its speaker needs many
-     * packets in the controller): reported done at once while the DS4s' buffers are free */
-    if (bt_ds4_stack_acl_sent(phys, stack_nintendo)) {
-        u16 one = 1;
-        if (inject_hci_event_num_compl_pkts(1, &virt, &one) != IOS_OK)
-            bt_ds4_stack_acl_unsent(phys);
-    }
 
     LOG_DEBUG("    v 0x%x -> p 0x%x\n", virt, phys);
 

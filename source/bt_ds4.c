@@ -180,6 +180,8 @@ _Static_assert(6 + DS4_AUDIO_FRAMES * SBC_FRAME_LEN(SPK_BITPOOL) + 4 <= DS4_AUDI
 /* Controller ACL buffers kept from the software stack for our packets: output
  * reports for each connection, and room for L2CAP signalling */
 #define ACL_SIGNALLING_ROOM 1
+/* Of the controller's buffers, always kept for a connected DS4's reports */
+#define DS4_RESERVE 2
 #define ACL_BUFFERS_WANTED  (BT_DS4_MAX_CONNECTIONS * MAX_ACL_IN_FLIGHT + ACL_SIGNALLING_ROOM)
 
 #define RX_BUFFER_SIZE          128
@@ -298,7 +300,6 @@ typedef struct {
     bool tone;      /* the test tone plays (Share + touchpad click) */
     bool tone_held;
     u8 short_reports; /* short input reports in a row after full ones */
-    u8 spk_sent_ago;  /* ticks since its last audio report (255: long ago) */
     u8 input_quiet;   /* ticks since its last input report */
     u8 tone_phase;
     bool spk_used;  /* it was on: the 0x11 reports carry the volumes */
@@ -380,9 +381,8 @@ static int acl_buffers;
 static u8 save_wanted;   /* after SAVE_QUIET_TICKS without sound: SAVE_ROUTINE or SAVE_KEEP */
 enum { SAVE_ROUTINE = 1, SAVE_KEEP };
 static u16 save_quiet;   /* ticks without sound (or since a disconnection) */
-static u16 borrowed;     /* the stack's packets reported done early, still in the controller */
-static u16 stack_buffers; /* the controller's ACL buffers the stack is told of */
-static void early_clear(void);
+static u16 acl_total;    /* the controller's ACL buffers (the stack is told of them all) */
+static u16 stack_in_ctl, stack_waiting; /* the stack's packets: in the controller, held back */
 /* The controller's largest ACL packet data */
 static u16 acl_mtu = DEFAULT_ACL_MTU;
 
@@ -932,8 +932,9 @@ static u32 crc32_le(u32 crc, const u8 *buf, int len)
     return ~crc;
 }
 
-/* Whether n more ACL packets can be sent on the connection: within the
- * controller buffers kept for us, leaving room for signalling */
+/* Whether n more ACL packets can be sent on the connection: within our share of the
+ * controller's buffers, leaving room for signalling; past DS4_RESERVE, within what the
+ * stack's packets (in the controller and held back) leave free */
 static bool acl_room(const conn_t *conn, int n)
 {
     int total = 0, limit;
@@ -944,9 +945,11 @@ static bool acl_room(const conn_t *conn, int n)
     if (!acl_buffers)
         return true;
     limit = acl_buffers > ACL_SIGNALLING_ROOM ? acl_buffers - ACL_SIGNALLING_ROOM : 1;
-    total = borrowed;
     for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
         total += conns[i].acl_in_flight;
+    /* (Within DS4_RESERVE the stack's held back ones don't count: those wait for us) */
+    if (total + n + stack_in_ctl + (total + n > DS4_RESERVE ? stack_waiting : 0) > acl_total)
+        return false;
     /* (With nothing in flight, what we kept is enough for an audio report) */
     return total ? total + n <= limit : n <= acl_buffers;
 }
@@ -1152,7 +1155,6 @@ static void spk_try_send(conn_t *conn)
         conn->audio_wait_ticks = 0;
     }
     audio_owner = conn;
-    conn->spk_sent_ago = 0;
     spk_log_first(conn, 0);
     if (conn->spk_reports < 255)
         conn->spk_reports++;
@@ -1481,7 +1483,6 @@ static void spk_set(conn_t *conn, bool on)
     conn->spk_count = conn->spk_rd = 0;
     conn->spk_phase = 0;
     conn->spk_primed = false;
-    conn->spk_sent_ago = 255;
     memset(&conn->sbc, 0, sizeof(conn->sbc));
     conn->output_dirty = true;
 }
@@ -1690,33 +1691,13 @@ int bt_ds4_num_listed(void)
 int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size)
 {
     acl_mtu = max_acl_size;
-    early_clear();
+    bt_ds4_stack_acl_forget();
     dbglog(DL_ACL_SIZE, 0, max_acl_size, num_acl_pkts);
-    /* Without DS4s the software stack keeps them all; with them, 4 of the Wii's 10 (two
-     * fifths), the DS4s 6: 5 of their packets in the controller, one for signalling.
-     * The stack shares its buffers out between its links: left 2 (v34-v54), with a Wii
-     * Remote and a DS4 one link's packets held up the other's, and the game dropped its
-     * player 2 (whichever it was) when the HOME menu's sound went to both */
-    acl_buffers = num_listed ? MIN2(ACL_BUFFERS_WANTED, num_acl_pkts - (2 * num_acl_pkts + 4) / 5) : 0;
-    stack_buffers = num_acl_pkts - acl_buffers;
+    /* The most the DS4s use (they share the controller's buffers with the stack's packets:
+     * bt_ds4_stack_acl_room()): all but 2 (half at least); none without DS4s */
+    acl_total = num_listed ? num_acl_pkts : 0;
+    acl_buffers = num_listed ? MIN2(ACL_BUFFERS_WANTED, MAX2(num_acl_pkts / 2, num_acl_pkts - 2)) : 0;
     return acl_buffers;
-}
-
-/* The ACL buffers the DS4s keep under libogc's stack: their reports, not sound */
-#define LIBOGC_ACL_BUFFERS 2
-
-/* The software stack is libogc's (homebrew), which can't be left few ACL buffers: with
- * none left, lp_acl_write() sends the packet anyway (its count wraps round), then sends it
- * again once one frees up, and its L2CAP crashes on what the doubled signals bring back
- * (a Command Reject it has no request for). Returns how many of ours to hand back to it,
- * keeping enough for the DS4s' reports (their sound needs more: it starves here). */
-int bt_ds4_stack_is_libogc(void)
-{
-    int give = acl_buffers > LIBOGC_ACL_BUFFERS ? acl_buffers - LIBOGC_ACL_BUFFERS : 0;
-
-    acl_buffers -= give;
-    dbglog(DL_ACL_LIBOGC, 0, give, acl_buffers);
-    return give;
 }
 
 void bt_ds4_request_save(void)
@@ -1725,130 +1706,102 @@ void bt_ds4_request_save(void)
     save_quiet = 0;
 }
 
-/* The game's stack's own packets (a Wii Remote's speaker) reported done as soon as they're
- * sent, while the DS4s' buffers are free: the stack has its few buffers back at once, not
- * when the controller gets round to reporting them (a quarter of a second for a lone one).
- * Each stays counted against the DS4s' buffers (borrowed) until the controller reports it
- * done, and that report is swallowed: the stack hears of each packet exactly once. While a
- * DS4 plays sound, 2 at most, unless the stack would be left none of its own; a buffer always
- * stays free for the DS4s' reports. */
+/* The stack is told of all the controller's ACL buffers, as on a Wii without fakemote (it
+ * shares them out between its links: told of 2, v34-v54, with a Wii Remote and a DS4 one
+ * link's packets held up the other's, and the game dropped its player 2 when the HOME
+ * menu's sound went to both). Ours use them too: the stack's packets to its own devices
+ * that would overfill the controller are held back by the platform (main.c) and sent on
+ * in order as buffers free up. A connected DS4 always has DS4_RESERVE of them for its
+ * reports; past that, the stack's packets go first. */
 #define INPUT_QUIET_TICKS 100
-#define EARLY_LINKS 4
-#define EARLY_WHILE_SOUND 2
-#define SPK_SOUNDING_TICKS 40
+#define STACK_LINKS 6
 static struct {
     u16 handle;
-    u16 count; /* reported early, still in the controller */
-    u16 held;  /* the stack's packets in the controller (those early too) */
-} early[EARLY_LINKS];
+    u16 count; /* its packets in the controller */
+} stack_links[STACK_LINKS];
 
-/* The stack's traffic to its own devices, logged each second it has some (a Wii Remote's
- * speaker: no connection sound, v44): packets sent, reported early, completed by the
- * controller; why not early (ST_*), the most borrowed */
-enum { ST_NOT_GAME = 1, ST_DS4_SOUND = 2, ST_NO_ROOM = 4, ST_NO_SLOT = 8 };
-static u16 st_sent, st_early, st_done, st_ticks;
-static u8 st_why, st_most;
+/* The stack's traffic to its own devices, logged each second it has some: packets sent on,
+ * held back first, completed by the controller; the most in the controller */
+static u16 st_sent, st_held, st_done, st_ticks;
+static u8 st_most;
 
-bool bt_ds4_stack_acl_sent(u16 handle, bool game)
+static int ds4_in_flight(int *reserve)
 {
-    int total = 0, slot = -1, held = 0;
-    static bool logged;
-
-    st_sent++;
-    if (!game || !acl_buffers) {
-        st_why |= ST_NOT_GAME;
-        return false;
+    int total = 0;
+    *reserve = 0;
+    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++) {
+        total += conns[i].acl_in_flight;
+        if (conns[i].state != CONN_FREE)
+            *reserve = DS4_RESERVE;
     }
-    for (int i = 0; i < EARLY_LINKS; i++) {
-        if (early[i].held && early[i].handle == handle) {
+    return total;
+}
+
+bool bt_ds4_stack_acl_room(void)
+{
+    int reserve, total = ds4_in_flight(&reserve);
+    return !acl_total || stack_in_ctl + 1 + MAX2(total, reserve) <= acl_total;
+}
+
+void bt_ds4_stack_acl_waiting(int n)
+{
+    if (n > stack_waiting)
+        st_held++;
+    stack_waiting = n;
+}
+
+void bt_ds4_stack_acl_sent(u16 handle)
+{
+    int slot = -1;
+    st_sent++;
+    for (int i = 0; i < STACK_LINKS; i++) {
+        if (stack_links[i].count && stack_links[i].handle == handle) {
             slot = i;
             break;
         }
-        if (!early[i].held && slot < 0)
+        if (!stack_links[i].count && slot < 0)
             slot = i;
     }
-    if (slot < 0) {
-        st_why |= ST_NO_SLOT;
-        return false;
-    }
-    early[slot].handle = handle;
-    early[slot].held++;
-    for (int i = 0; i < EARLY_LINKS; i++)
-        held += early[i].held;
-    /* This one takes the stack's last buffer (its packets in the controller, less those
-     * reported early): early whatever a DS4's sound, or the stack can send nothing, to
-     * a DS4's fake Wiimote either. (A Wii Remote's sound in the controller, the game
-     * couldn't send to a DS4's fake Wiimote for 3 s and dropped it, v51) */
-    bool starved = held - borrowed >= stack_buffers;
-    /* A DS4 playing sound (an audio report in the last 200 ms; its speaker is on all game
-     * long, sound or not): the stack's devices get EARLY_WHILE_SOUND at most, the DS4s the
-     * rest. (None at all, a Wii Remote beside a DS4 had 2 buffers all game: its sound lost,
-     * the HOME menu's volume sounds on both at once a crash, v49) */
-    int cap = acl_buffers;
-    for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++) {
-        if (conns[i].spk_on && conns[i].spk_sent_ago < SPK_SOUNDING_TICKS)
-            cap = EARLY_WHILE_SOUND;
-        total += conns[i].acl_in_flight;
-    }
-    if (borrowed >= cap && !starved) {
-        st_why |= ST_DS4_SOUND;
-        return false;
-    }
-    /* (ACL_SIGNALLING_ROOM is kept anyway: one more for the DS4s' reports, their rumble
-     * and light bar; starved or not) */
-    if (borrowed + total + 1 + ACL_SIGNALLING_ROOM >= acl_buffers) {
-        st_why |= ST_NO_ROOM;
-        return false;
-    }
-    early[slot].count++;
-    borrowed++;
-    st_early++;
-    st_most = MAX2(st_most, borrowed);
-    if (!logged) {
-        logged = true;
-        dbglog(DL_ACL_LIBOGC, 2, handle, acl_buffers);
-    }
-    return true;
+    /* (No slot: not counted. The controller's report of it is ignored likewise) */
+    if (slot < 0)
+        return;
+    stack_links[slot].handle = handle;
+    stack_links[slot].count++;
+    stack_in_ctl++;
+    st_most = MAX2(st_most, stack_in_ctl);
 }
 
-/* Of count packets of the handle's the controller reports done, how many were reported early
- * (and are no longer borrowed) */
-static u16 early_take(u16 handle, u16 count, bool done)
+/* count of the handle's packets out of the controller (done, or its link gone) */
+static void stack_done(u16 handle, u16 count)
 {
-    for (int i = 0; i < EARLY_LINKS; i++) {
-        if (early[i].held && early[i].handle == handle) {
-            u16 s = MIN2(count, early[i].count);
-            early[i].count -= s;
-            borrowed -= s;
-            /* (Done by the controller: no longer in it) */
-            if (done)
-                early[i].held -= MIN2(count, early[i].held);
-            return s;
+    for (int i = 0; i < STACK_LINKS; i++) {
+        if (stack_links[i].count && stack_links[i].handle == handle) {
+            u16 s = MIN2(count, stack_links[i].count);
+            stack_links[i].count -= s;
+            stack_in_ctl -= s;
+            return;
         }
     }
-    return 0;
-}
-
-void bt_ds4_stack_acl_unsent(u16 handle)
-{
-    early_take(handle, 1, false);
 }
 
 /* A link of the stack's gone: the controller frees its packets without reporting them */
 void bt_ds4_stack_link_gone(u16 handle)
 {
-    early_take(handle, 0xFFFF, true);
+    stack_done(handle, 0xFFFF);
+    bt_ds4_platform_drop_held_acl(handle);
 }
 
-static void early_clear(void)
+/* Nothing in the controller as far as we know (a reset; or the stack's held back too long:
+ * a count gone wrong mustn't keep it from sending for good) */
+void bt_ds4_stack_acl_forget(void)
 {
-    memset(early, 0, sizeof(early));
-    borrowed = 0;
+    memset(stack_links, 0, sizeof(stack_links));
+    stack_in_ctl = 0;
 }
 
 void bt_ds4_reset(void)
 {
-    early_clear();
+    bt_ds4_stack_acl_forget();
     for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
         if (conns[i].state != CONN_FREE)
             conn_teardown(&conns[i]);
@@ -1904,16 +1857,10 @@ static int filter_num_completed_packets(u8 *ev, int len)
             for (int k = 0; k < BT_DS4_MAX_CONNECTIONS; k++)
                 spk_try_send(&conns[k]);
         } else {
-            /* The stack's: those it heard of early aren't its again */
-            u16 c = rd16(e + 2), s = early_take(rd16(e) & 0x0fff, c, true);
+            /* The stack's: no longer in the controller (the platform sends on those held back) */
+            u16 c = rd16(e + 2);
+            stack_done(rd16(e) & 0x0fff, c);
             st_done += c;
-            if (s) {
-                wr16(e + 2, c - s);
-                for (int k = 0; k < BT_DS4_MAX_CONNECTIONS; k++)
-                    try_send_output(&conns[k]);
-            }
-            if (c == s)
-                continue;
             if (kept != i)
                 memcpy(p + 1 + 4 * kept, e, 4); /* moves forwards: no overlap */
             kept++;
@@ -2239,10 +2186,10 @@ void bt_ds4_tick(void)
     now_ticks++;
     if (++st_ticks >= AUDIO_WINDOW) {
         if (st_sent || st_done)
-            dbglog(DL_ACL_LIBOGC, 3, MIN2(st_sent, 255) << 8 | MIN2(st_early, 255),
-                   MIN2(st_most, 15) << 12 | st_why << 8 | MIN2(st_done, 255));
-        st_sent = st_early = st_done = st_ticks = 0;
-        st_why = st_most = 0;
+            dbglog(DL_ACL_LIBOGC, 3, MIN2(st_sent, 255) << 8 | MIN2(st_held, 255),
+                   MIN2(st_most, 15) << 12 | MIN2(stack_waiting, 15) << 8 | MIN2(st_done, 255));
+        st_sent = st_held = st_done = st_ticks = 0;
+        st_most = 0;
     }
     save_quiet = save_quiet < SAVE_QUIET_TICKS ? save_quiet + 1 : save_quiet;
     for (int i = 0; i < BT_DS4_MAX_CONNECTIONS; i++)
@@ -2326,8 +2273,6 @@ void bt_ds4_tick(void)
         }
         if (conn->acl_in_flight && ++conn->acl_wait_ticks > ACL_COMPLETION_TIMEOUT)
             conn->acl_in_flight = conn->audio_pending = 0;
-        if (conn->spk_sent_ago < 255)
-            conn->spk_sent_ago++;
         /* No input for half a second (it sends 60 to 250 a second): the output report again,
          * every half second, to wake it. (Not while the resends after its first full report
          * still come, nor while the link's stuck: it hears nothing then either) */

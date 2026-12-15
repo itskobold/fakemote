@@ -11,7 +11,7 @@ _A Wii cIOS module that fakes Wiimotes from the input of USB game controllers._
 | DualShock 4 [CUH-ZCT2x]  | Sony Corp.  | 054c      | 09cc       |
 
 - DS3 and DS4 support includes LEDs, rumble, and the accelerometer
-- A DS4 connected over Bluetooth plays the Wii Remote speaker's sound on its own speaker (a test tone, Share+touchpad click, is built with `-DBT_DS4_TEST_TONE`)
+- A DS4 connected over Bluetooth plays the Wii Remote speaker's sound on its own speaker (a test tone, Share+touchpad click, is built with `-DBT_DS4_TEST_TONE`). Known issue: its sound can crackle, the game's packets to its Wii Remotes going first in the Bluetooth controller's buffers (they're all the game's, as on a Wii without fakemote: with fewer, a game dropped its player 2)
 - DS4's touchpad is used to emulate the Wiimote IR Camera pointer
 - Both controllers emulate a Wiimote with an extension: Nunchuk, none or Classic Controller. Press L2+R2+L3+R3 to cycle through them (L1+L3 on controllers without L2 and R2). Virtual Console titles start with the Classic Controller, everything else with the Nunchuk; a choice made with the combo stays for that title
 - A DS4's touchpad is the IR pointer (direct mode). Without a touchpad, or in the Classic Controller layout, there are three IR pointer emulation modes: direct (touchpad, only for DS4), analog axis relative (move the pointer with the right analog) and analog axis absolute (the pointer is moved proportionally to the right analog starting from the center). Press R1+R3 to switch between them

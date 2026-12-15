@@ -103,13 +103,9 @@ bool bt_ds4_hold_reset(void) { return false; }
 void bt_ds4_note_host_hci_command(u16 opcode) { (void)opcode; }
 int bt_ds4_num_listed(void) { return listed; }
 int bt_ds4_reserve_acl_buffers(int n, int m) { (void)n; (void)m; return 0; }
-static int libogc_give, libogc_seen;
-int bt_ds4_stack_is_libogc(void) { libogc_seen++; return libogc_give; }
 static u64 title_now; /* what ES says runs (0: ES failed) */
-static int early_ok, early_calls, early_gone;
-bool bt_ds4_stack_acl_sent(u16 h, bool g) { (void)h; early_calls += g; return early_ok && g; }
-void bt_ds4_stack_acl_unsent(u16 h) { (void)h; }
-void bt_ds4_stack_link_gone(u16 h) { early_gone += h == 0x0042; }
+static int links_gone;
+void bt_ds4_stack_link_gone(u16 h) { links_gone += h == 0x0042; }
 static int save_requests;
 void bt_ds4_request_save(void) { save_requests++; }
 u64 current_title_id(void) { return title_now; }
@@ -269,29 +265,11 @@ int main(void)
     static u8 name[248];
     memcpy(name, "Wii", 4);
     int evn = n_ev;
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, sizeof(name), NULL) && !libogc_seen && n_ev == evn,
-          "a named controller: Nintendo's stack, buffers stay kept");
-    libogc_give = 6;
+    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, sizeof(name), NULL) && n_ev == evn,
+          "a named controller (Nintendo's stack): goes down, nothing injected");
     name[0] = 0;
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && libogc_seen == 1,
-          "an empty name (libogc's): goes down, and libogc's stack is recognised");
-    e = next_event(HCI_EVENT_NUM_COMPL_PKTS);
-    CHECK(e && e[2] == 1 && rd16(e + 5) == 6, "its kept buffers come back as completed packets (%d)",
-          e ? rd16(e + 5) : -1);
-    libogc_give = 0;
-    evn = n_ev;
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && n_ev == evn, "none kept: nothing injected");
-    libogc_seen = 0;
-    title_now = 0x0001000053463845ULL; /* a disc game */
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && !libogc_seen,
-          "an empty name under a game's title: Nintendo's stack, buffers stay kept");
-    title_now = 0x000100014C554C5AULL; /* the Homebrew Channel's, kept by its apps */
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && libogc_seen == 1,
-          "under the Homebrew Channel's title: libogc's");
-    title_now = 0x000100004E494E54ULL; /* Nintendont's loader */
-    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && libogc_seen == 2,
-          "under Nintendont's: libogc's");
-    title_now = 0;
+    CHECK(cmd(HCI_CMD_WRITE_LOCAL_NAME, name, 1, NULL) && n_ev == evn,
+          "an empty name (libogc's): the same (all buffers are the stack's either way)");
     ev_rd = n_ev;
 
     printf("a game's stack sends to a device of its own\n");
@@ -307,29 +285,15 @@ int main(void)
         hci_state_handle_hci_event_from_controller(ce, sizeof(ce));
         u16 v = rd16(ce + 3);
         u8 pl[4] = { 0x02, 0x01, 0x04, 0x00 };
-        early_ok = 1;
-        early_calls = 0;
-        CHECK(v != 0x0042 && acl_out(v, 0x0001, pl, 4), "its data goes to the controller (handle 0x%x)", v);
-        e = next_event(HCI_EVENT_NUM_COMPL_PKTS);
-        CHECK(early_calls == 1 && e && e[2] == 1 && rd16(e + 3) == v && rd16(e + 5) == 1,
-              "the DS4s' buffers free: that one packet reported done at once (%d)", e ? rd16(e + 5) : -1);
-        early_ok = 0;
         int evn2 = n_ev;
-        CHECK(acl_out(v, 0x0001, pl, 4) && n_ev == evn2, "not free: nothing injected");
-        /* homebrew's: nothing lent */
-        title_now = 0;
-        cmd(HCI_CMD_WRITE_LOCAL_NAME, name, sizeof(name), NULL);
-        early_calls = 0;
-        early_ok = 1;
-        acl_out(v, 0x0001, pl, 4);
-        CHECK(early_calls == 0, "under homebrew's stack: not asked");
-        early_ok = 0;
+        CHECK(v != 0x0042 && acl_out(v, 0x0001, pl, 4) && n_ev == evn2,
+              "its data goes to the controller (handle 0x%x), nothing reported done early", v);
         u8 dc[2 + sizeof(hci_discon_compl_ep)] = { HCI_EVENT_DISCON_COMPL, sizeof(hci_discon_compl_ep), 0 };
         wr16(dc + 3, 0x0042);
         dc[5] = 0x13;
         save_requests = 0;
         hci_state_handle_hci_event_from_controller(dc, sizeof(dc));
-        CHECK(save_requests == 1 && early_gone == 1, "the device gone: the log saved (kept), its early packets forgotten");
+        CHECK(save_requests == 1 && links_gone == 1, "the device gone: the log saved (kept), its packets forgotten");
         u8 rj[7] = { 0 };
         cmd(HCI_CMD_REJECT_CON, rj, sizeof(rj), NULL);
         CHECK(save_requests == 2, "a connection the stack turns away: the log saved (kept)");

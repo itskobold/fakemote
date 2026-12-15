@@ -105,7 +105,7 @@ def describe(code, a, b, c):
     if code == 31:
         return f"late reply     to our timed-out {op(b)}, swallowed"
     if code == 32:
-        return f"ACL buffers    stack gets {b}, the DS4s keep {c}"
+        return f"ACL buffers    the controller has {b}, the stack told of them all; the DS4s use {c} at most"
     if code == 33:
         return f"inquiry        {'STARTED: the stack is looking for devices' if a else 'ended'}"
     if code == 34:
@@ -205,15 +205,12 @@ def describe(code, a, b, c):
         return f"pairings       {a} controllers paired with the Wii{', updated' if c else ''}{full}"
     if code == 54:
         if a == 3:
-            why = [n for bit, n in ((1, "not a game's stack"), (2, "a DS4 playing sound (2 at most)"), (4, "no buffers spare"), (8, "no slot")) if (c >> 8) & bit]
-            return (f"stack ACL      1 s: {b >> 8} packets to its own devices, {b & 0xff} reported done early,"
-                    f" {c & 0xff} completed by the dongle, at most {c >> 12} borrowed"
-                    + (f"; not early: {', '.join(why)}" if why else ""))
-        if a == 2:
-            return f"ACL early      the game's stack sends to its own device (handle 0x{b:03X}): its packets reported done at once while the DS4s' {c} buffers are free"
+            return (f"stack ACL      1 s: {b >> 8} packets to its own devices, {b & 0xff} of them held back first"
+                    f" (the controller full), {c & 0xff} completed by the dongle; at most {c >> 12} in the"
+                    f" controller, {(c >> 8) & 15} held back at the end")
         if a == 1:
-            return "stack          names the controller \"\" (as libogc does), but a game or channel runs: Nintendo's, all ACL buffers kept"
-        return f"libogc stack   homebrew's stack: {b} ACL buffers handed back to it, {c} kept for the DS4s"
+            return "libogc stack   homebrew's stack names the controller \"\""
+        return "stack          names the controller: Nintendo's"
     if code == 46:
         return f"  ...          {b} repeats of the events above (not logged)"
     if code == 45:

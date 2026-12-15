@@ -197,6 +197,17 @@ static int oh1_bt_fd = -1;
 #define MAX_HELD_COMMANDS 4
 static ipcmessage *held_commands[MAX_HELD_COMMANDS];
 static int num_held_commands;
+/* The stack's ACL packets to its own devices held back while the controller's buffers
+ * are full (bt_ds4_stack_acl_room()): sent on in order. As many as the stack can have
+ * unacknowledged (the controller's buffers) */
+#define MAX_HELD_ACL 16
+#define HELD_ACL_MAX_TICKS 100 /* held back longer: the count of what's in the controller forgotten */
+static struct {
+    ipcmessage *msg;
+    u16 handle, len;
+} held_acl_out[MAX_HELD_ACL];
+static int num_held_acl;
+static u16 held_acl_out_ticks;
 
 /* ACL data on a connection handle nobody knows yet. Its Connection Complete
  * event comes first from the controller, but on another USB endpoint: it can be
@@ -373,6 +384,31 @@ static bool hold_command(ipcmessage *msg)
     return true;
 }
 
+static ipcmessage *release_held_acl(void)
+{
+    ipcmessage *msg = held_acl_out[0].msg;
+    bt_ds4_stack_acl_sent(held_acl_out[0].handle);
+    num_held_acl--;
+    for (int i = 0; i < num_held_acl; i++)
+        held_acl_out[i] = held_acl_out[i + 1];
+    bt_ds4_stack_acl_waiting(num_held_acl);
+    held_acl_out_ticks = 0;
+    return msg;
+}
+
+void bt_ds4_platform_drop_held_acl(u16 handle)
+{
+    int kept = 0;
+    for (int i = 0; i < num_held_acl; i++) {
+        if (handle == 0xFFFF || held_acl_out[i].handle == handle)
+            os_message_queue_ack(held_acl_out[i].msg, held_acl_out[i].len);
+        else
+            held_acl_out[kept++] = held_acl_out[i];
+    }
+    num_held_acl = kept;
+    bt_ds4_stack_acl_waiting(kept);
+}
+
 static void request_rearm(bool *needed, int *cookie)
 {
     *needed = true;
@@ -429,8 +465,22 @@ static int handle_oh1_dev_ioctlv(ipcmessage *recv_msg, ipcmessage **ret_msg, u32
             data = vector[2].data;
             log_l2cap_signals(data, wLength, 1);
             hci_state_handle_acl_data_out_request_from_host(data, wLength, fwd_to_usb);
-            /* If we don't have to hand it down, we can already ACK it */
-            if (!*fwd_to_usb) {
+            if (*fwd_to_usb) {
+                /* To a device of the stack's: held back if the controller's buffers are
+                 * full, or others are (they go first). Unacknowledged till it's sent */
+                u8 *d = data;
+                u16 handle = (d[0] | d[1] << 8) & 0x0fff;
+                if ((num_held_acl || !bt_ds4_stack_acl_room()) && num_held_acl < MAX_HELD_ACL) {
+                    held_acl_out[num_held_acl].msg = recv_msg;
+                    held_acl_out[num_held_acl].handle = handle;
+                    held_acl_out[num_held_acl++].len = wLength;
+                    bt_ds4_stack_acl_waiting(num_held_acl);
+                    *fwd_to_usb = false;
+                    break;
+                }
+                bt_ds4_stack_acl_sent(handle);
+            } else {
+                /* If we don't have to hand it down, we can already ACK it */
                 ret = os_message_queue_ack(recv_msg, wLength);
             }
         } else if (bEndpoint == EP_ACL_DATA_IN) {
@@ -694,6 +744,7 @@ static void flush_ready_queue(int queue_id)
 void bt_ds4_platform_flush_stack_queues(void)
 {
     ensure_initalized();
+    bt_ds4_platform_drop_held_acl(0xFFFF);
     flush_ready_queue(ready_usb_intr_msg_queue_id);
     flush_ready_queue(ready_usb_bulk_in_msg_queue_id);
     intr_copies = 0;
@@ -775,6 +826,12 @@ __attribute__((used)) static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmes
     ensure_initalized();
 
     while (1) {
+        /* The stack's packets held back go on, in order, as the controller's buffers free up */
+        if (num_held_acl && bt_ds4_stack_acl_room()) {
+            *ret_msg = release_held_acl();
+            ret = IOS_OK;
+            break;
+        }
         ret = os_message_queue_receive(queueid, &recv_data, flags);
         if (ret != IOS_OK) {
             LOG_DEBUG("Message queue recv err: %d\n", ret);
@@ -795,6 +852,10 @@ __attribute__((used)) static int OH1_IOS_ReceiveMessage_hook(int queueid, ipcmes
             egc_handle_events();
             input_devices_tick();
             bt_ds4_tick();
+            if (num_held_acl && ++held_acl_out_ticks > HELD_ACL_MAX_TICKS) {
+                held_acl_out_ticks = 0;
+                bt_ds4_stack_acl_forget();
+            }
             fake_wiimote_mgr_tick_devices();
             if (held_acl && ++held_acl_ticks > UNKNOWN_ACL_WAIT)
                 retry_held_acl(true);

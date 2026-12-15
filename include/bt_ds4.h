@@ -50,15 +50,18 @@ int bt_ds4_filter_hci_event(u8 *event, int len);
 bool bt_ds4_filter_acl_in(const u8 *acl, int len);
 
 /* The controller has num_acl_pkts ACL buffers of max_acl_size bytes
- * (Read_Buffer_Size): the software stack must not count on the ones our packets
- * use. Returns how many to keep from it (0 if no DS4 is listed). */
+ * (Read_Buffer_Size), the stack told of them all. Returns the most our packets
+ * use (0 if no DS4 is listed). */
 int bt_ds4_reserve_acl_buffers(int num_acl_pkts, int max_acl_size);
-int bt_ds4_stack_is_libogc(void);
-/* The stack sent a packet to a device of its own (handle: the controller's; game: a game's
- * stack, Nintendo's): whether to report it done now (bt_ds4_stack_acl_unsent() if that
- * can't be done) */
-bool bt_ds4_stack_acl_sent(u16 handle, bool game);
-void bt_ds4_stack_acl_unsent(u16 handle);
+/* The stack's packets to its own devices (handle: the controller's) share the
+ * controller's buffers with ours. Whether one more fits now: if not, the platform
+ * holds it back (bt_ds4_stack_acl_waiting(): how many it holds) and sends it on
+ * later, in order, telling bt_ds4_stack_acl_sent() as each goes */
+bool bt_ds4_stack_acl_room(void);
+void bt_ds4_stack_acl_sent(u16 handle);
+void bt_ds4_stack_acl_waiting(int n);
+/* Forget what's in the controller (a reset; held back too long) */
+void bt_ds4_stack_acl_forget(void);
 /* A link of the stack's disconnected (handle: the controller's) */
 void bt_ds4_stack_link_gone(u16 handle);
 /* The log saved (and kept) once there's been no sound for a while */
@@ -104,5 +107,7 @@ void bt_ds4_platform_release_held_commands(void);
 bool bt_ds4_platform_host_page_scan(void);
 /* A software stack's HCI Reset: drop what was queued for the stack before it */
 void bt_ds4_platform_flush_stack_queues(void);
+/* The stack's packets held back for the handle's link (0xFFFF: all) thrown away, as sent */
+void bt_ds4_platform_drop_held_acl(u16 handle);
 
 #endif

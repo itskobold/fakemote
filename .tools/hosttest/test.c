@@ -106,6 +106,8 @@ int bt_ds4_platform_send_acl(const void *d, u16 len)
 static int free_msgs = 8;
 int bt_ds4_platform_free_msgs(void) { return free_msgs; }
 void bt_ds4_platform_release_held_commands(void) { released++; }
+static int held_dropped;
+void bt_ds4_platform_drop_held_acl(u16 h) { held_dropped += h == 0x0050; }
 static bool host_page_scan = true;
 bool bt_ds4_platform_host_page_scan(void) { return host_page_scan; }
 static pkt_t *last_hci(void) { return &hci_out[(n_hci - 1) % 256]; }
@@ -653,10 +655,9 @@ int main(void)
     run();
     for (int i = 0; i < 3; i++) { bt_ds4_tick(); run(); }
     CHECK(last_output[7] == 0xFF, "the latest state is sent once packets complete");
-    CHECK(bt_ds4_reserve_acl_buffers(8, 339) == 4 && bt_ds4_reserve_acl_buffers(10, 339) == 6 &&
-          bt_ds4_reserve_acl_buffers(14, 339) == 8 && bt_ds4_reserve_acl_buffers(3, 339) == 1 &&
-          bt_ds4_reserve_acl_buffers(255, 339) == 17,
-          "controller ACL buffers kept: three fifths (a Wii's 10: 6, the stack 4), at most 17");
+    CHECK(bt_ds4_reserve_acl_buffers(8, 339) == 6 && bt_ds4_reserve_acl_buffers(10, 339) == 8 &&
+          bt_ds4_reserve_acl_buffers(3, 339) == 1 && bt_ds4_reserve_acl_buffers(255, 339) == 17,
+          "the most of the controller's ACL buffers the DS4s use: all but 2 (half at least), at most 17");
     bt_ds4_reserve_acl_buffers(3, 339); /* 1 kept: one packet of ours in flight at most */
     before = n_acl;
     for (int i = 0; i < 10; i++) dev->driver->set_rumble(dev, i & 1);
@@ -666,40 +667,41 @@ int main(void)
     CHECK(last_output[7] == 0xFF, "and the latest state still gets there");
     bt_ds4_reserve_acl_buffers(255, 339);
 
-    /* the game's stack's own packets, reported done early while our buffers are free */
+    /* the game's stack's own packets: they share the controller's buffers with ours */
     {
-        bt_ds4_reserve_acl_buffers(14, 339); /* 8 kept */
+        CHECK(bt_ds4_reserve_acl_buffers(10, 339) == 8, "a Wii's 10 buffers: the stack told of all, the DS4s use 8 at most");
         run();
         for (int i = 0; i < 3; i++) { bt_ds4_tick(); run(); }
         int ok = 0;
-        while (ok < 20 && bt_ds4_stack_acl_sent(0x0050, true)) ok++;
-        CHECK(ok == 6, "early: as many as our buffers, one kept for the DS4's reports, one for signalling (%d)", ok);
-        CHECK(!bt_ds4_stack_acl_sent(0x0050, false), "not a game's stack: none early");
+        while (ok < 20 && bt_ds4_stack_acl_room()) { bt_ds4_stack_acl_sent(0x0050); ok++; }
+        CHECK(ok == 8, "the stack's: all but the 2 kept for a connected DS4 (%d)", ok);
         before = n_acl;
-        dev->driver->set_rumble(dev, false);
-        CHECK(n_acl == before + 1, "and that one still takes an output report");
-        run();
+        for (int i = 0; i < 6; i++) dev->driver->set_rumble(dev, i & 1);
+        CHECK(n_acl - before == 2, "the DS4's output reports: its 2, then they wait (%d)", n_acl - before);
         u8 nc[5] = { 1, 0x50, 0x00, 3, 0 }, out[16];
-        CHECK(event(0x13, nc, 5, out) == 0, "the controller's report for packets heard of early: swallowed");
-        nc[3] = 5;
         int r = event(0x13, nc, 5, out);
-        CHECK(r == 7 && rd16(out + 3) == 0x50 && rd16(out + 5) == 2,
-              "more than were early: the rest reach the stack (%d)", r > 0 ? rd16(out + 5) : -1);
-        CHECK(bt_ds4_stack_acl_sent(0x0050, true), "borrowed ones back: early again");
+        CHECK(r == 7 && rd16(out + 3) == 0x50 && rd16(out + 5) == 3,
+              "the controller reports 3 of the stack's done: they reach it (%d)", r > 0 ? rd16(out + 5) : -1);
+        CHECK(bt_ds4_stack_acl_room(), "and it has room again");
+        bt_ds4_stack_acl_waiting(1);
+        before = n_acl;
+        run(); /* the DS4's two done: its waiting report goes, the stack's held one counted */
+        CHECK(n_acl - before == 1 && last_output[7] == 0xFF, "the DS4's latest state (rumble on) goes once its own are done (%d)", n_acl - before);
+        bt_ds4_stack_acl_sent(0x0050);
+        bt_ds4_stack_acl_waiting(0);
         bt_ds4_stack_link_gone(0x0050);
-        run();
-        bt_ds4_speaker_enable(dev, true);
-        run();
-        CHECK(bt_ds4_stack_acl_sent(0x0050, true), "the DS4's speaker on, but no sound: early still");
-        bt_ds4_stack_link_gone(0x0050);
+        int room = 0;
+        while (room < 20 && bt_ds4_stack_acl_room()) { bt_ds4_stack_acl_sent(0x0051); room++; }
+        CHECK(room >= 7 && held_dropped == 1,
+              "the link gone: its packets out of the controller, those held back dropped, room again (%d)", room);
+        bt_ds4_stack_acl_forget();
+        CHECK(bt_ds4_stack_acl_room(), "forgotten: room");
         log_st_b = -1;
         for (int i = 0; i < 200; i++) bt_ds4_tick();
-        CHECK(log_st_b >= 0 && (log_st_b >> 8) == 10 && (log_st_b & 0xff) == 8 && (log_st_c & 0xff) == 8 &&
-              ((log_st_c >> 8) & 0xf) == (1 | 4) && (log_st_c >> 12) == 6,
-              "logged each second: 10 sent, 8 early, 8 completed, the most borrowed 6, why not (0x%x 0x%x)",
+        CHECK(log_st_b >= 0 && (log_st_b >> 8) == 9 + room && (log_st_b & 0xff) == 1 && (log_st_c & 0xff) == 3 &&
+                  (log_st_c >> 12) >= 8,
+              "logged each second: sent, held back once, 3 completed, the most in the controller (0x%x 0x%x)",
               log_st_b, log_st_c);
-        SPK_OFF(dev);
-        for (int i = 0; i < 150; i++) bt_ds4_tick();
         run();
         bt_ds4_reserve_acl_buffers(255, 339);
     }
@@ -1364,31 +1366,16 @@ int main(void)
         for (int i = 0; i < 40; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
         CHECK(audio_reports > a && audio_reports - a <= 16 && log_dropped <= 0,
               "1.5 s after it: the sound plays, the samples from before not (%d reports)", audio_reports - a);
-        /* a Wii Remote beside it: its packets reported early, 2 at most while the DS4 plays
-         * sound, more once it's been quiet 200 ms */
+        /* a Wii Remote beside it, its sound filling the controller (14 buffers here) */
         int e = 0;
-        while (e < 10 && bt_ds4_stack_acl_sent(0x0050, true)) e++;
-        CHECK(e == 2, "while the DS4 plays sound: 2 early at most (%d)", e);
-        /* refused while the stack has buffers of its own (6), till one would take its last */
-        int refused = 1;
-        while (refused < 20 && !bt_ds4_stack_acl_sent(0x0050, true)) refused++;
-        CHECK(refused == 5, "the stack's last buffer taken: early all the same, it could send nothing else (%d refused)",
-              refused);
-        CHECK(bt_ds4_stack_acl_sent(0x0050, true), "and the next: one of its buffers always free");
-        u8 nc[5] = { 1, 0x50, 0, 9, 0 };
-        u8 ev_out[8];
-        int r = event(0x13, nc, 5, ev_out);
-        CHECK(r == 7 && rd16(ev_out + 5) == 5,
-              "the controller reports the 9 done: the 5 not early reach the stack (%d)", r > 0 ? rd16(ev_out + 5) : -1);
-        CHECK(bt_ds4_stack_acl_sent(0x0050, true) && bt_ds4_stack_acl_sent(0x0050, true) &&
-                  !bt_ds4_stack_acl_sent(0x0050, true),
-              "none in the controller: 2 early again, then the cap");
+        while (e < 20 && bt_ds4_stack_acl_room()) { bt_ds4_stack_acl_sent(0x0050); e++; }
+        CHECK(e >= 10, "while the DS4 plays sound, the stack's packets fill what's left (%d)", e);
+        int a2 = audio_reports;
+        for (int i = 0; i < 40; i++) { bt_ds4_speaker_data(dev, tone, 40, 3000); bt_ds4_tick(); run(); }
+        CHECK(audio_reports > a2 && !bt_ds4_stack_acl_room(),
+              "the DS4's sound goes on in the 2 kept for it, the controller full (%d reports)", audio_reports - a2);
         bt_ds4_stack_link_gone(0x0050);
-        for (int i = 0; i < 60; i++) { bt_ds4_tick(); run(); }
-        e = 0;
-        while (e < 10 && bt_ds4_stack_acl_sent(0x0050, true)) e++;
-        CHECK(e > 2, "its sound over 200 ms ago: more (%d)", e);
-        bt_ds4_stack_link_gone(0x0050);
+        CHECK(bt_ds4_stack_acl_room(), "the stack's done: room for it again");
         SPK_OFF(dev);
         for (int i = 0; i < 40; i++) { bt_ds4_tick(); run(); }
         input(rep, full_report(rep, 0x80, 0x80, 0x08, 0, 0));

@@ -47,7 +47,7 @@ enum {
     DL_ACL_HELD,         /* ACL data on a handle not known yet, held for its Connection
                           * Complete: b: handle */
     DL_CMD_LATE,         /* a late reply to our timed-out HCI command, swallowed: b: opcode */
-    DL_ACL_RESERVED,     /* controller ACL buffers kept for the DS4s: b: the stack's, c: ours */
+    DL_ACL_RESERVED,     /* controller ACL buffers: b: all (the stack told of them), c: the most ours use */
     DL_INQUIRY,          /* the stack's inquiry: a: 1 started, 0 ended */
     DL_FAKE_FOUND,       /* inquiry result for a discoverable fake Wiimote: a: fake Wiimote */
     DL_FAKE_HOST_CON,    /* the stack connected to a fake Wiimote: a: fake Wiimote, b: handle */
@@ -89,14 +89,11 @@ enum {
                           * a: | handle; b: code << 8 | ident; c: its first 2 parameter
                           * bytes, 0xFFFF if it overruns its frame */
     DL_STACK_BIG,        /* more data than the stack's read takes, cut: b: size, c: room */
-    DL_ACL_LIBOGC,       /* libogc's stack (homebrew) seen: b: ACL buffers handed back to
-                          * it, c: the ones still kept for the DS4s. a 1: the controller
-                          * named "" under a game's or channel's title: Nintendo's stack.
-                          * a 2: a game's stack's packets to its own devices reported done
-                          * early from now (b: the first's handle, c: the DS4s' buffers)
-                          * a 3: a second of the stack's packets to its own devices: b: sent
-                          * << 8 | reported early, c: most borrowed << 12 | why not early
-                          * << 8 | completed by the controller */
+    DL_ACL_LIBOGC,       /* the controller named "": a 1: libogc's stack (homebrew), 0: a
+                          * game's or channel's title runs, Nintendo's. a 3: a second of the
+                          * stack's packets to its own devices: b: sent to the controller << 8
+                          * | held back first, c: the most in the controller << 12 | held
+                          * back at the second's end << 8 | completed by the controller */
     DL_TITLE,            /* the title ES says runs: a: its type's low byte (0xFF: ES
                           * failed, b: the error; 0xFE: none, Nintendont's IOS), b, c:
                           * its ID's low 32 bits */
@@ -109,7 +106,7 @@ enum {
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 55
+#define FAKEMOTE_VERSION 56
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */
