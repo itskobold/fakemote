@@ -39,7 +39,8 @@ u64 current_title_id(void);
  *   7  the IOS it is for (its slot, as IOS_GetVersion() says: 58 for the
  *      emulators WiiFlow starts), 0 for any
  *   8  the title ID it is for (big-endian); with the upper half 0, any
- *      title whose lower half (the game's ID) matches */
+ *      title whose lower half (the game's ID) matches; all 0: any title,
+ *      even none (byte 7 should then name the IOS) */
 #define HINT_PATH "/shared2/sys/ds4wiibt.hnt"
 enum {
     HINT_START_STOCK,       /* fakemote's own choice (default_extension()) */

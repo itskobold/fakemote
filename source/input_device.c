@@ -236,11 +236,17 @@ void input_devices_load_hint(const u8 *d, int len)
 
 static bool hint_matches(u64 title)
 {
-    if (!hint.valid || !title)
+    if (!hint.valid)
         return false;
     /* The IOS's slot, as IOS_GetVersion() reads it (the cIOS installer puts it
      * in the kernel's version): WiiFlow itself runs on another one */
     if (hint.ios && hint.ios != (u8)(os_kernel_get_version() >> 16))
+        return false;
+    /* Title 0: whatever runs on that IOS, even when ES names no title (homebrew
+     * a loader started after reloading the IOS) */
+    if (!hint.title)
+        return true;
+    if (!title)
         return false;
     if (hint.title >> 32)
         return title == hint.title;
@@ -633,8 +639,16 @@ int input_device_resume(input_device_t *input_device)
     /* Connected with its extension already attached, as a Wiimote with one plugged in
      * would be: the title's default when the title has changed, else as last switched */
     u64 title = current_title_id();
-    if (title && title != input_device->ext_title) {
-        input_device->ext_title = title;
+    /* What the launch hint makes of this connection, logged each time: the boot
+     * entries (version, hint read) scroll out of a long log */
+    dbglog(DL_VERSION, FAKEMOTE_VERSION, 2, 0);
+    dbglog(DL_HINT, 3, (hint.valid ? 0x8000 : 0) | hint.start << 8 | hint.ios,
+           (u8)(os_kernel_get_version() >> 16) << 8 | hint_matches(title));
+    /* No title from ES (homebrew started after the IOS was reloaded): only a
+     * launch hint for any title has a say, once (~0 stands for "no title") */
+    u64 key = title ? title : ~0ull;
+    if ((title || hint_matches(0)) && key != input_device->ext_title) {
+        input_device->ext_title = key;
         choose_for_title(input_device, title);
     }
     fake_wiimote_t *wiimote = input_device->assigned_wiimote;

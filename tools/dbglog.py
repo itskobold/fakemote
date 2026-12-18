@@ -206,12 +206,21 @@ def describe(code, a, b, c):
         if a == 1:
             why = {0: "no file", 1: "too short", 2: "not a hint", 3: "another version"}.get(b, b)
             return f"launch hint    none ({why}): fakemote's own choices"
+        if a == 3:
+            if not b & 0x8000:
+                return f"launch hint    checked at a connection: no hint read at boot (this IOS: {c >> 8})"
+            start = {0: "own choice", 1: "Wii Remote", 2: "Nunchuk", 3: "Classic", 4: "Classic N64"}.get((b >> 8) & 0x7F, (b >> 8) & 0x7F)
+            ios = f"IOS {b & 0xFF}" if b & 0xFF else "any IOS"
+            return (f"launch hint    checked at a connection: hint {start} for {ios}, this IOS {c >> 8}: "
+                    + ("applies" if c & 1 else "doesn't apply"))
         ext = {0: "a Wii Remote alone", 1: "with a Nunchuk", 2: "a Classic Controller"}.get(c >> 8, f"extension {c >> 8}")
         return f"launch hint    applied to input device {b}: {ext}" + (", N64 layout" if c & 0xFF else "")
     if code == 60:
         how = {0: "as the hint says", 1: "the game asked (auto)", 2: "L3 pressed"}.get(c, c)
         return f"hold           input device {a}: {'sideways' if b else 'upright'} ({how})"
     if code == 58:
+        if b == 2:
+            return f"fakemote v{a}   (as a controller connects)"
         return f"fakemote v{a} started" + (" (Friivolution's build: hooks patched into the IOS)" if b == 1 else "")
     if code == 57:
         return f"ASSERT FAILED  line {b} of {chr(c >> 8)}{chr(c & 0xFF)}*.c: Bluetooth stops here"

@@ -472,6 +472,27 @@ int main(void)
         input_device_report_input(p);
         CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "L3 doesn't touch a Classic Controller");
 
+        /* What WiiFlow writes for the emulators: any title on IOS58, even none (ES may
+         * name no title after the loader's IOS reloads) */
+        input_devices_load_hint(NULL, -1);
+        title_now = 0x0001000052534245ull; /* no hint, another title: Nunchuk to start from */
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "(setup) no hint: Nunchuk");
+        load_hint(HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 58, 0);
+        title_now = 0;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "any-title hint, no title from ES: Classic Controller");
+        title_now = 0x0000000100000002ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "any-title hint, the System Menu's title: Classic Controller");
+        kernel_version = 249 << 16 | 21011;
+        title_now = 0x0001000052534245ull;
+        input_device_resume(p);
+        title_now = 0x0000000100000002ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "any-title hint on another IOS: ignored");
+        kernel_version = 58 << 16 | 21011;
+
         /* A sideways game, by its ID alone (upper half 0) */
         load_hint(HINT_START_WIIMOTE, HINT_HOLD_SIDEWAYS, 0, 0x534d4e45ull); /* SMNE */
         title_now = 0x00010000534d4e45ull;

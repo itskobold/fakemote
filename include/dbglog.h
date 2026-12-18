@@ -102,19 +102,22 @@ enum {
                           * list is full of real controllers), c: changed and saved */
     DL_ASSERT,           /* an assert failed: the Bluetooth thread stops. b: line, c: the
                           * first two letters of the source file's name */
-    DL_VERSION,          /* at boot: a: fakemote's version (FAKEMOTE_VERSION) */
+    DL_VERSION,          /* at boot: a: fakemote's version (FAKEMOTE_VERSION); b 2: logged
+                          * again as a controller connects */
     DL_HINT,             /* the launch hint: a 0: read at boot, b: start << 8 | hold, c:
                           * IOS << 8 | the title's last ID byte; a 1: none or unusable,
                           * b: 0 no file, 1 too short, 2 not a hint, 3 another version;
                           * a 2: applied to an input device, b: its slot, c: extension << 8
-                          * | 1 if the N64 layout */
+                          * | 1 if the N64 layout; a 3: checked as a controller (re)connects,
+                          * b: 0x8000 if a hint was read | start << 8 | its IOS, c: this
+                          * IOS's slot << 8 | 1 if the hint is for what runs now */
     DL_HOLD,             /* a Wii Remote without an extension turned: a: input device
                           * slot, b: 1 sideways, 0 upright, c: 0 by the hint, 1 by the
                           * game (auto), 2 by L3 */
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 57
+#define FAKEMOTE_VERSION 58
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */
