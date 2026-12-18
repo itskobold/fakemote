@@ -27,6 +27,34 @@ u64 current_title_id(void);
  * says NINTENDONT_TITLE, which starts with a Classic Controller */
 #define NINTENDONT_IOS_REVISION 0x4E44
 #define NINTENDONT_TITLE        0x000100004E494E54ULL /* "NINT" */
+
+/* The launch hint: how the next title's controllers start, written by the
+ * loader (WiiFlow) before it reloads the IOS, and read once by main() at boot.
+ * fakemote never writes it. No file (or one that doesn't match the title)
+ * means fakemote behaves as it always has. 16 bytes:
+ *   0  'F' 'M' 'H' 'T'
+ *   4  version: 1
+ *   5  start: HINT_START_*
+ *   6  hold of a Wii Remote without an extension: HINT_HOLD_*
+ *   7  the IOS it is for (its slot, as IOS_GetVersion() says: 58 for the
+ *      emulators WiiFlow starts), 0 for any
+ *   8  the title ID it is for (big-endian); with the upper half 0, any
+ *      title whose lower half (the game's ID) matches */
+#define HINT_PATH "/shared2/sys/ds4wiibt.hnt"
+enum {
+    HINT_START_STOCK,       /* fakemote's own choice (default_extension()) */
+    HINT_START_WIIMOTE,     /* a Wii Remote alone */
+    HINT_START_NUNCHUK,     /* with a Nunchuk */
+    HINT_START_CLASSIC,     /* a Classic Controller */
+    HINT_START_CLASSIC_N64, /* a Classic Controller, the DS4 laid out as an N64 pad */
+};
+enum {
+    HINT_HOLD_AUTO,     /* from what the game asks for: IR data means upright */
+    HINT_HOLD_UPRIGHT,
+    HINT_HOLD_SIDEWAYS,
+};
+/* main() hands over what it read (len < 0: no file) */
+void input_devices_load_hint(const u8 *data, int len);
 void input_devices_tick(void);
 
 /** Used by input devices **/

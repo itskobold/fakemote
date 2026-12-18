@@ -116,6 +116,11 @@ void fake_wiimote_handle_acl_data_out_request_from_host(fake_wiimote_t *wiimote,
 void fake_wiimote_set_extension(fake_wiimote_t *wiimote, enum wiimote_ext_e ext);
 void fake_wiimote_report_input(fake_wiimote_t *wiimote, u16 buttons);
 void fake_wiimote_report_accelerometer(fake_wiimote_t *wiimote, u16 acc_x, u16 acc_y, u16 acc_z);
+/* The game has the IR camera on and asks for its data in the reports: the
+ * Wiimote is held upright, pointing at the screen */
+bool fake_wiimote_wants_ir(const fake_wiimote_t *wiimote);
+/* Reports are on (they're off for a moment after an extension change) */
+bool fake_wiimote_reporting(const fake_wiimote_t *wiimote);
 void fake_wiimote_report_ir_dots(fake_wiimote_t *wiimote,
                                  struct ir_dot_t ir_dots[static IR_MAX_DOTS]);
 void fake_wiimote_report_input_ext(fake_wiimote_t *wiimote, u16 buttons, const void *ext_data,

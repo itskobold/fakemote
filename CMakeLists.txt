@@ -96,7 +96,8 @@ add_custom_command(
 # .gitmodules ignores the submodule's changes, so the tree (and the version
 # hash) stays clean.
 set(EGC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/embedded-game-controller)
-set(EGC_PATCHES ${CMAKE_CURRENT_SOURCE_DIR}/patches/egc-usb-fixes.patch)
+set(EGC_PATCHES ${CMAKE_CURRENT_SOURCE_DIR}/patches/egc-usb-fixes.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/egc-ds4-only.patch)
 foreach(EGC_PATCH ${EGC_PATCHES})
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${EGC_PATCH})
     # (safe.directory: the tree may belong to another user, in a container)

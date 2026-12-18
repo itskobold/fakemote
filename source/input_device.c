@@ -4,6 +4,7 @@
 #include "button_map.h"
 #include "egc.h"
 #include "fake_wiimote.h"
+#include "syscalls.h"
 #include "types.h"
 #include "utils.h"
 #include "wiimote.h"
@@ -83,6 +84,55 @@ static const struct {
 	},
 };
 
+/* A Wii Remote held sideways (d-pad on the left), as the DS4 is held: its d-pad
+ * turned a quarter, 1 and 2 under the right thumb (□ and ✕), A and B above */
+static const u16 wiimote_sideways_button_map[EGC_GAMEPAD_BUTTON_COUNT] = {
+    [EGC_GAMEPAD_BUTTON_NORTH] = WIIMOTE_BUTTON_B,
+    [EGC_GAMEPAD_BUTTON_EAST] = WIIMOTE_BUTTON_A,
+    [EGC_GAMEPAD_BUTTON_SOUTH] = WIIMOTE_BUTTON_TWO,
+    [EGC_GAMEPAD_BUTTON_WEST] = WIIMOTE_BUTTON_ONE,
+    [EGC_GAMEPAD_BUTTON_DPAD_UP] = WIIMOTE_BUTTON_RIGHT,
+    [EGC_GAMEPAD_BUTTON_DPAD_DOWN] = WIIMOTE_BUTTON_LEFT,
+    [EGC_GAMEPAD_BUTTON_DPAD_LEFT] = WIIMOTE_BUTTON_UP,
+    [EGC_GAMEPAD_BUTTON_DPAD_RIGHT] = WIIMOTE_BUTTON_DOWN,
+    [EGC_GAMEPAD_BUTTON_START] = WIIMOTE_BUTTON_PLUS,
+    [EGC_GAMEPAD_BUTTON_BACK] = WIIMOTE_BUTTON_MINUS,
+    [EGC_GAMEPAD_BUTTON_LEFT_STICK] = WIIMOTE_BUTTON_HOME,
+    [EGC_GAMEPAD_BUTTON_GUIDE] = WIIMOTE_BUTTON_HOME,
+    [EGC_GAMEPAD_BUTTON_TOUCHPAD] = WIIMOTE_BUTTON_A,
+};
+
+/* The Classic Controller for N64 Virtual Console titles, laid out by position
+ * as an N64 pad: A on ✕, B on □, Z on L2, R on R1 and R2; C-buttons on the
+ * right stick. ○ and △ are left free. */
+static const u16 classic_n64_button_map[EGC_GAMEPAD_BUTTON_COUNT] = {
+    [EGC_GAMEPAD_BUTTON_SOUTH] = CLASSIC_CTRL_BUTTON_A,
+    [EGC_GAMEPAD_BUTTON_WEST] = CLASSIC_CTRL_BUTTON_B,
+    [EGC_GAMEPAD_BUTTON_DPAD_UP] = CLASSIC_CTRL_BUTTON_UP,
+    [EGC_GAMEPAD_BUTTON_DPAD_DOWN] = CLASSIC_CTRL_BUTTON_DOWN,
+    [EGC_GAMEPAD_BUTTON_DPAD_LEFT] = CLASSIC_CTRL_BUTTON_LEFT,
+    [EGC_GAMEPAD_BUTTON_DPAD_RIGHT] = CLASSIC_CTRL_BUTTON_RIGHT,
+    [EGC_GAMEPAD_BUTTON_START] = CLASSIC_CTRL_BUTTON_PLUS,
+    [EGC_GAMEPAD_BUTTON_BACK] = CLASSIC_CTRL_BUTTON_MINUS,
+    [EGC_GAMEPAD_BUTTON_LEFT_PADDLE1] = CLASSIC_CTRL_BUTTON_ZL,
+    [EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1] = CLASSIC_CTRL_BUTTON_FULL_R,
+    [EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_R,
+    [EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = CLASSIC_CTRL_BUTTON_FULL_L,
+    [EGC_GAMEPAD_BUTTON_LEFT_STICK] = CLASSIC_CTRL_BUTTON_HOME,
+    [EGC_GAMEPAD_BUTTON_GUIDE] = CLASSIC_CTRL_BUTTON_HOME,
+};
+
+/* The launch hint (input_device.h), if main() read a usable one */
+static struct {
+    bool valid;
+    u8 start, hold, ios;
+    u64 title;
+} hint;
+
+/* Auto hold: the game's wish must last this long before the Wiimote turns,
+ * so a report mode set for a moment while a scene loads doesn't turn it */
+#define HOLD_SWITCH_TICKS 100 /* 0.5 s @ 200Hz */
+
 static const u8 ir_analog_axis_map[EGC_GAMEPAD_AXIS_COUNT] = {
     [EGC_GAMEPAD_AXIS_RIGHTX] = BM_IR_AXIS_X,
     [EGC_GAMEPAD_AXIS_RIGHTY] = BM_IR_AXIS_Y,
@@ -117,6 +167,17 @@ static struct input_device_t {
     u16 save_feedback_ticks;
     /* The title the extension was last chosen for (see default_extension()) */
     u64 ext_title;
+    /* The launch hint applies to that title: the hold below and L3 work */
+    bool hinted;
+    /* Its Classic Controller is laid out as an N64 pad */
+    bool n64_layout;
+    /* Without an extension: HINT_HOLD_*, and how it's held now */
+    u8 hold;
+    bool sideways;
+    /* Ticks the game has wanted the other hold (HINT_HOLD_AUTO) */
+    u16 hold_ticks;
+    /* L3 down, and nothing else of the extension combo pressed with it yet */
+    bool l3_down, l3_alone;
 } input_devices[MAX_INPUT_DEVS];
 
 /* The extension cycle (L2 + R2 + L3 + R3): Nunchuk, none, Classic Controller */
@@ -142,6 +203,85 @@ static u8 default_extension(u64 title)
             if ((u8)(title >> 24) == *c)
                 return WIIMOTE_EXT_CLASSIC;
     return WIIMOTE_EXT_NUNCHUK;
+}
+
+void input_devices_load_hint(const u8 *d, int len)
+{
+    hint.valid = false;
+    if (len < 0) {
+        dbglog(DL_HINT, 1, 0, 0);
+        return;
+    }
+    if (len < 16) {
+        dbglog(DL_HINT, 1, 1, 0);
+        return;
+    }
+    if (d[0] != 'F' || d[1] != 'M' || d[2] != 'H' || d[3] != 'T') {
+        dbglog(DL_HINT, 1, 2, 0);
+        return;
+    }
+    if (d[4] != 1) {
+        dbglog(DL_HINT, 1, 3, 0);
+        return;
+    }
+    hint.start = d[5];
+    hint.hold = d[6] <= HINT_HOLD_SIDEWAYS ? d[6] : HINT_HOLD_UPRIGHT;
+    hint.ios = d[7];
+    hint.title = 0;
+    for (int i = 8; i < 16; i++)
+        hint.title = hint.title << 8 | d[i];
+    hint.valid = true;
+    dbglog(DL_HINT, 0, hint.start << 8 | d[6], hint.ios << 8 | (u8)hint.title);
+}
+
+static bool hint_matches(u64 title)
+{
+    if (!hint.valid || !title)
+        return false;
+    /* The IOS's slot, as IOS_GetVersion() reads it (the cIOS installer puts it
+     * in the kernel's version): WiiFlow itself runs on another one */
+    if (hint.ios && hint.ios != (u8)(os_kernel_get_version() >> 16))
+        return false;
+    if (hint.title >> 32)
+        return title == hint.title;
+    return (u32)title == (u32)hint.title;
+}
+
+/* How the controller starts for this title: the launch hint's way if it is for
+ * this title, fakemote's own otherwise */
+static void choose_for_title(input_device_t *input_device, u64 title)
+{
+    input_device->hinted = hint_matches(title);
+    input_device->n64_layout = false;
+    input_device->hold = HINT_HOLD_UPRIGHT;
+    input_device->hold_ticks = 0;
+    input_device->l3_down = false;
+    input_device->extension = default_extension(title);
+    if (!input_device->hinted) {
+        input_device->sideways = false;
+        return;
+    }
+
+    switch (hint.start) {
+    case HINT_START_WIIMOTE:
+        input_device->extension = WIIMOTE_EXT_NONE;
+        break;
+    case HINT_START_NUNCHUK:
+        input_device->extension = WIIMOTE_EXT_NUNCHUK;
+        break;
+    case HINT_START_CLASSIC_N64:
+        input_device->n64_layout = true;
+        /* fall through */
+    case HINT_START_CLASSIC:
+        input_device->extension = WIIMOTE_EXT_CLASSIC;
+        break;
+    }
+    input_device->hold = hint.hold;
+    input_device->sideways = hint.hold == HINT_HOLD_SIDEWAYS;
+    dbglog(DL_HINT, 2, input_device - input_devices,
+           input_device->extension << 8 | input_device->n64_layout);
+    if (input_device->sideways)
+        dbglog(DL_HOLD, input_device - input_devices, 1, 0);
 }
 
 static bool is_usb_ds4(const egc_input_device_t *device)
@@ -306,6 +446,12 @@ bool input_device_add(egc_input_device_t *device)
             input_devices[i].sync_ticks = device->connection == EGC_CONNECTION_BT ? SYNC_WINDOW : 0;
             input_devices[i].extension = WIIMOTE_EXT_NUNCHUK;
             input_devices[i].ext_title = 0;
+            input_devices[i].hinted = false;
+            input_devices[i].n64_layout = false;
+            input_devices[i].hold = HINT_HOLD_UPRIGHT;
+            input_devices[i].sideways = false;
+            input_devices[i].hold_ticks = 0;
+            input_devices[i].l3_down = false;
             /* An index into ir_emu_modes[]: start with the touchpad if there is one */
             input_devices[i].ir_emu_mode_idx = 0;
             if (device->desc->num_touch_points == 0)
@@ -489,7 +635,7 @@ int input_device_resume(input_device_t *input_device)
     u64 title = current_title_id();
     if (title && title != input_device->ext_title) {
         input_device->ext_title = title;
-        input_device->extension = default_extension(title);
+        choose_for_title(input_device, title);
     }
     fake_wiimote_t *wiimote = input_device->assigned_wiimote;
     int ret;
@@ -534,6 +680,62 @@ void input_device_speaker_data(input_device_t *input_device, const s16 *samples,
         bt_ds4_speaker_data(input_device->device, samples, n, rate);
 }
 
+/* L3 alone, on a hinted title with a Wii Remote without an extension, turns it
+ * between upright and sideways for the rest of the title (the hold is then
+ * the player's, not the game's). L3 has no other use on a controller with a
+ * PS button, but it's in the extension combo: it counts on release, and only
+ * if nothing else of that combo was pressed with it. */
+static void check_l3_turn(input_device_t *input_device, u32 buttons)
+{
+    const u32 others = BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK) |
+                       BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) |
+                       BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1);
+
+    if (!input_device->hinted || !has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE))
+        return;
+    if (buttons & BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK)) {
+        if (!input_device->l3_down) {
+            input_device->l3_down = true;
+            input_device->l3_alone = true;
+        }
+        if (buttons & others)
+            input_device->l3_alone = false;
+        return;
+    }
+    if (!input_device->l3_down)
+        return;
+    input_device->l3_down = false;
+    if (!input_device->l3_alone || input_device->extension != WIIMOTE_EXT_NONE)
+        return;
+    input_device->sideways = !input_device->sideways;
+    input_device->hold = input_device->sideways ? HINT_HOLD_SIDEWAYS : HINT_HOLD_UPRIGHT;
+    input_device->hold_ticks = 0;
+    dbglog(DL_HOLD, input_device - input_devices, input_device->sideways, 2);
+}
+
+/* HINT_HOLD_AUTO: upright while the game asks for the IR camera's data,
+ * sideways otherwise, once that has lasted HOLD_SWITCH_TICKS */
+static void check_auto_hold(input_device_t *input_device, const fake_wiimote_t *wiimote)
+{
+    bool want_sideways;
+
+    if (input_device->hold != HINT_HOLD_AUTO || input_device->extension != WIIMOTE_EXT_NONE ||
+        !fake_wiimote_reporting(wiimote)) {
+        input_device->hold_ticks = 0;
+        return;
+    }
+    want_sideways = !fake_wiimote_wants_ir(wiimote);
+    if (want_sideways == input_device->sideways) {
+        input_device->hold_ticks = 0;
+        return;
+    }
+    if (++input_device->hold_ticks < HOLD_SWITCH_TICKS)
+        return;
+    input_device->sideways = want_sideways;
+    input_device->hold_ticks = 0;
+    dbglog(DL_HOLD, input_device - input_devices, want_sideways, 1);
+}
+
 bool input_device_report_input(input_device_t *input_device)
 {
     const egc_input_state_t *input = &input_device->device->state;
@@ -545,6 +747,7 @@ bool input_device_report_input(input_device_t *input_device)
     enum bm_ir_emulation_mode_e ir_emu_mode;
     s32 acc[3];
     bool acc_in_wiimote_axes = false;
+    bool sideways;
     /* A controller with a touchpad points with it alone, but with the Classic
      * Controller's layout (where R3 + R1 can still switch to the stick) */
     bool touch_only = input_device->device->desc->num_touch_points > 0 &&
@@ -582,16 +785,31 @@ bool input_device_report_input(input_device_t *input_device)
     if (has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE))
         buttons &= ~BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
 
+    check_l3_turn(input_device, input->gamepad.buttons);
+    check_auto_hold(input_device, wiimote);
+    sideways = input_device->sideways && input_device->extension == WIIMOTE_EXT_NONE;
+
     if (input_device->extension != WIIMOTE_EXT_CLASSIC) {
-        bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons, input_mappings.wiimote_button_map,
+        bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons,
+                       sideways ? wiimote_sideways_button_map : input_mappings.wiimote_button_map,
                        &wiimote_buttons);
     }
 
     if (input_device->device->desc->num_accelerometers > 0) {
         acc_in_wiimote_axes = get_wiimote_accel(input_device, acc);
-        fake_wiimote_report_accelerometer(wiimote, accel_egc_to_wiimote(acc[0]),
-                                          accel_egc_to_wiimote(acc[1]),
-                                          accel_egc_to_wiimote(acc[2]));
+        if (sideways && acc_in_wiimote_axes) {
+            /* Turned a quarter: the Wiimote's front (+Y) points to the
+             * player's left, its left side (+X) at the player. The IR roll
+             * below still takes the upright axes. */
+            s32 turned[3] = { -acc[1], acc[0], acc[2] };
+            fake_wiimote_report_accelerometer(wiimote, accel_egc_to_wiimote(turned[0]),
+                                              accel_egc_to_wiimote(turned[1]),
+                                              accel_egc_to_wiimote(turned[2]));
+        } else {
+            fake_wiimote_report_accelerometer(wiimote, accel_egc_to_wiimote(acc[0]),
+                                              accel_egc_to_wiimote(acc[1]),
+                                              accel_egc_to_wiimote(acc[2]));
+        }
     }
 
     ir_emu_mode = touch_only ? BM_IR_EMULATION_MODE_DIRECT
@@ -623,7 +841,9 @@ bool input_device_report_input(input_device_t *input_device)
                                       sizeof(extension_data.nunchuk));
     } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
         bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
-                       input->gamepad.axes, input_mappings.classic_button_map,
+                       input->gamepad.axes,
+                       input_device->n64_layout ? classic_n64_button_map
+                                                : input_mappings.classic_button_map,
                        input_mappings.classic_analog_axis_map, &extension_data.classic);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.classic));

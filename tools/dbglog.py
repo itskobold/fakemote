@@ -196,6 +196,21 @@ def describe(code, a, b, c):
             return f"title          ES didn't say which title runs (error {b - 0x10000 if b & 0x8000 else b})"
         name = bytes([b >> 8, b & 0xFF, c >> 8, c & 0xFF]).decode("ascii", "replace")
         return f"title          the title running is 0001{a:04X}-{name}"
+    if code == 59:
+        if a == 0:
+            start = {0: "fakemote's own choice", 1: "a Wii Remote alone", 2: "with a Nunchuk",
+                     3: "a Classic Controller", 4: "a Classic Controller, N64 layout"}.get(b >> 8, f"start {b >> 8}")
+            hold = {0: "hold auto", 1: "upright", 2: "sideways"}.get(b & 0xFF, f"hold {b & 0xFF}")
+            ios = f"IOS {c >> 8}" if c >> 8 else "any IOS"
+            return f"launch hint    read: {start}, {hold}, for {ios}, title ending 0x{c & 0xFF:02X}"
+        if a == 1:
+            why = {0: "no file", 1: "too short", 2: "not a hint", 3: "another version"}.get(b, b)
+            return f"launch hint    none ({why}): fakemote's own choices"
+        ext = {0: "a Wii Remote alone", 1: "with a Nunchuk", 2: "a Classic Controller"}.get(c >> 8, f"extension {c >> 8}")
+        return f"launch hint    applied to input device {b}: {ext}" + (", N64 layout" if c & 0xFF else "")
+    if code == 60:
+        how = {0: "as the hint says", 1: "the game asked (auto)", 2: "L3 pressed"}.get(c, c)
+        return f"hold           input device {a}: {'sideways' if b else 'upright'} ({how})"
     if code == 58:
         return f"fakemote v{a} started" + (" (Friivolution's build: hooks patched into the IOS)" if b == 1 else "")
     if code == 57:

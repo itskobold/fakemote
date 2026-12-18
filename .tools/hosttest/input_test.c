@@ -59,6 +59,19 @@ void fake_wiimote_report_input_ext(fake_wiimote_t *w, u16 b, const void *e, u8 s
     w->buttons = b;
 }
 void fake_wiimote_release_input_device(fake_wiimote_t *w) { w->input_device = NULL; }
+static bool game_wants_ir = true, game_reporting = true;
+static s32 kernel_version = 249 << 16 | 21011; /* WiiFlow's cIOS 249 */
+s32 os_kernel_get_version(void) { return kernel_version; }
+bool fake_wiimote_wants_ir(const fake_wiimote_t *w) { (void)w; return game_wants_ir; }
+bool fake_wiimote_reporting(const fake_wiimote_t *w) { (void)w; return game_reporting; }
+
+static void load_hint(u8 start, u8 hold, u8 ios, u64 title)
+{
+    u8 d[16] = { 'F', 'M', 'H', 'T', 1, start, hold, ios };
+    for (int i = 0; i < 8; i++)
+        d[8 + i] = title >> (56 - 8 * i);
+    input_devices_load_hint(d, sizeof(d));
+}
 static int disconnects;
 int fake_wiimote_disconnect(fake_wiimote_t *w)
 {
@@ -411,6 +424,169 @@ int main(void)
         title_now = NINTENDONT_TITLE;
         input_device_resume(p);
         CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "Nintendont (GameCube): Classic Controller");
+        input_device_handle_removed(&pad, NULL);
+    }
+
+    printf("launch hint, hold (sideways) and the N64 layout\n");
+    {
+        static const egc_device_description_t full_desc = {
+            .vendor_id = 0x054c, .product_id = 0x05c4,
+            .available_buttons = BUTTONS | BIT(EGC_GAMEPAD_BUTTON_GUIDE) |
+                                 BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1) |
+                                 BIT(EGC_GAMEPAD_BUTTON_SOUTH),
+            .num_touch_points = 2, .num_accelerometers = 1,
+        };
+        const u32 L3 = BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
+        egc_input_device_t pad;
+        u8 ext_a[32], ext_b[32];
+        init_dev(&pad, &full_desc, EGC_CONNECTION_BT);
+        input_device_add(&pad);
+
+        /* No file: as always */
+        input_devices_load_hint(NULL, -1);
+        title_now = 0x0000000100000002ull; /* the System Menu (WiiFlow from Priiloader) */
+        input_device_t *p = assign(1);
+        CHECK(p && fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "no hint: Nunchuk, as today");
+        u8 bad[16] = "FMHX";
+        input_devices_load_hint(bad, 16);
+        title_now = 0x0001000052534245ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "a file that isn't a hint is ignored");
+
+        /* For IOS58 (the emulators): WiiFlow itself, on cIOS 249, isn't touched */
+        load_hint(HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 58, 0x0000000100000002ull);
+        title_now = 0x0000000100000002ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "WiiFlow on cIOS 249: an IOS58 hint is ignored");
+        kernel_version = 58 << 16 | 21011;
+        load_hint(HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 58, 0x0000000100000002ull);
+        title_now = 0x0001000052534245ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "a hint for another title is ignored");
+        title_now = 0x0000000100000002ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "an emulator plugin: Classic Controller");
+        pad.state.gamepad.buttons = L3;
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = 0;
+        input_device_report_input(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "L3 doesn't touch a Classic Controller");
+
+        /* A sideways game, by its ID alone (upper half 0) */
+        load_hint(HINT_START_WIIMOTE, HINT_HOLD_SIDEWAYS, 0, 0x534d4e45ull); /* SMNE */
+        title_now = 0x00010000534d4e45ull;
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_NONE, "NSMBW: a Wii Remote alone");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_TWO, "sideways: cross is 2 (0x%x)", fakes[1].buttons);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_WEST);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_ONE, "square is 1");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_DPAD_UP);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_RIGHT, "the d-pad's up is the Remote's right");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_DPAD_LEFT);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_UP, "and left its up");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_GUIDE);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_HOME, "PS is still HOME");
+        pad.state.gamepad.buttons = 0;
+        pad.state.gamepad.accelerometer[0].x = EGC_ACCELEROMETER_RES_PER_G; /* 1 g to the player's left */
+        pad.state.gamepad.accelerometer[0].y = 0;
+        pad.state.gamepad.accelerometer[0].z = 0;
+        input_device_report_input(p);
+        CHECK(acc_y == ACCEL_ONE_G && acc_x == ACCEL_ZERO_G,
+              "sideways motion: the player's left is the Remote's front (x %u y %u)", acc_x, acc_y);
+        pad.state.gamepad.accelerometer[0].x = 0;
+        pad.state.gamepad.accelerometer[0].y = EGC_ACCELEROMETER_RES_PER_G; /* towards the screen */
+        input_device_report_input(p);
+        CHECK(acc_x == (u16)(2 * ACCEL_ZERO_G - ACCEL_ONE_G) && acc_y == ACCEL_ZERO_G,
+              "and towards the screen its right side (x %u y %u)", acc_x, acc_y);
+        pad.state.gamepad.accelerometer[0].y = 0;
+
+        /* L3 turns it, alone; not as part of the extension combo */
+        pad.state.gamepad.buttons = L3;
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = 0;
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "L3: upright, cross is A again");
+        pad.state.gamepad.buttons = L3;
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = L3 | BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK);
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = 0;
+        input_device_report_input(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "L3 with R3 doesn't turn it");
+        pad.state.gamepad.buttons = 0;
+
+        /* Auto: upright while the game wants IR data, sideways after 0.5 s without */
+        load_hint(HINT_START_WIIMOTE, HINT_HOLD_AUTO, 0, 0x52384045ull);
+        title_now = 0x0001000052384045ull;
+        input_device_resume(p);
+        game_wants_ir = true;
+        for (int i = 0; i < 300; i++)
+            input_device_report_input(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "auto, IR wanted: upright");
+        game_wants_ir = false;
+        for (int i = 0; i < 98; i++)
+            input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "IR off for less than 0.5 s: still upright");
+        for (int i = 0; i < 3; i++)
+            input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_TWO, "then sideways");
+        game_reporting = false;
+        game_wants_ir = true;
+        for (int i = 0; i < 300; i++)
+            input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_TWO, "not while reports are off");
+        game_reporting = true;
+        for (int i = 0; i < 101; i++)
+            input_device_report_input(p);
+        CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "IR wanted again: upright");
+        pad.state.gamepad.buttons = 0;
+
+        /* N64 VC: Classic Controller laid out by position */
+        load_hint(HINT_START_CLASSIC_N64, HINT_HOLD_UPRIGHT, 0, 0x000100014e414345ull);
+        title_now = 0x000100014e414345ull; /* NACE */
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "N64 VC: Classic Controller");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        memcpy(ext_a, last_ext, sizeof(ext_a));
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_WEST);
+        input_device_report_input(p);
+        memcpy(ext_b, last_ext, sizeof(ext_b));
+        u8 n64_l2[32], n64_r2[32];
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1);
+        input_device_report_input(p);
+        memcpy(n64_l2, last_ext, sizeof(n64_l2));
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1);
+        input_device_report_input(p);
+        memcpy(n64_r2, last_ext, sizeof(n64_r2));
+        /* The same buttons on the ordinary layout: circle is a, cross b, R1 R */
+        title_now = 0x000100014e414245ull; /* NABE, no hint for it */
+        input_device_resume(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_EAST);
+        input_device_report_input(p);
+        CHECK(!memcmp(ext_a, last_ext, sizeof(ext_a)), "N64 layout: cross is a");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(!memcmp(ext_b, last_ext, sizeof(ext_b)), "square is b");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1);
+        input_device_report_input(p);
+        CHECK(!memcmp(n64_l2, last_ext, sizeof(n64_l2)), "L2 is ZL (Z)");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        input_device_report_input(p);
+        CHECK(!memcmp(n64_r2, last_ext, sizeof(n64_r2)), "R2 is R");
+        pad.state.gamepad.buttons = 0;
         input_device_handle_removed(&pad, NULL);
     }
 

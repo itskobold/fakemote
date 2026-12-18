@@ -1200,6 +1200,24 @@ static void read_bt_ds4_list(void)
         bt_ds4_load_list(buf, ret);
 }
 
+/* The launch hint (input_device.h): what the loader wants the next title's
+ * controllers to start as. Read once, here, before any title runs: the FS
+ * answers by now (SYSCONF and the DS4 list were read). */
+static void read_hint(void)
+{
+    static u8 buf[32] ATTRIBUTE_ALIGN(32);
+    int fd, ret;
+
+    fd = os_open(HINT_PATH, IOS_OPEN_READ);
+    if (fd < 0) {
+        input_devices_load_hint(buf, -1);
+        return;
+    }
+    ret = os_read(fd, buf, sizeof(buf));
+    os_close(fd);
+    input_devices_load_hint(buf, ret < 0 ? -1 : ret);
+}
+
 static int init(void)
 {
     u8 *conf_buffer = boot_buffer;
@@ -1235,6 +1253,8 @@ static int init(void)
     read_bt_ds4_list();
 
     dbglog_create_file();
+    /* After the log is up, so what it found is logged */
+    read_hint();
 #ifdef FAKEMOTE_STATIC_HOOKS
     dbglog(DL_VERSION, FAKEMOTE_VERSION, 1, 0);
 #else

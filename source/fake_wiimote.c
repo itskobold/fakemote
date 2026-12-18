@@ -380,9 +380,30 @@ void fake_wiimote_report_input(fake_wiimote_t *wiimote, u16 buttons)
 
 void fake_wiimote_report_accelerometer(fake_wiimote_t *wiimote, u16 acc_x, u16 acc_y, u16 acc_z)
 {
-    wiimote->acc_x = acc_x & 0x3FF;
-    wiimote->acc_y = acc_y & 0x3FF;
-    wiimote->acc_z = acc_z & 0x3FF;
+    acc_x &= 0x3FF;
+    acc_y &= 0x3FF;
+    acc_z &= 0x3FF;
+    if (acc_x == wiimote->acc_x && acc_y == wiimote->acc_y && acc_z == wiimote->acc_z)
+        return;
+    wiimote->acc_x = acc_x;
+    wiimote->acc_y = acc_y;
+    wiimote->acc_z = acc_z;
+    /* Motion is new data, as a button press is: a game that asked for reports
+     * only on change (not continuous) must get it too, or a shake with no
+     * button pressed never reaches it. A real Wiimote's accelerometer changes
+     * all the time, so it reports all the time in that mode as well. */
+    if (input_report_acc_size(wiimote->reporting_mode))
+        wiimote->input_dirty = true;
+}
+
+bool fake_wiimote_wants_ir(const fake_wiimote_t *wiimote)
+{
+    return wiimote->status.ir && input_report_ir_size(wiimote->reporting_mode) > 0;
+}
+
+bool fake_wiimote_reporting(const fake_wiimote_t *wiimote)
+{
+    return wiimote->reporting_mode != INPUT_REPORT_ID_REPORT_DISABLED;
 }
 
 void fake_wiimote_report_ir_dots(fake_wiimote_t *wiimote,
