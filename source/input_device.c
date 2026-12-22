@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "input_device.h"
 #include "bt_ds4.h"
 #include "dbglog.h"
@@ -126,7 +128,10 @@ static const u16 classic_n64_button_map[EGC_GAMEPAD_BUTTON_COUNT] = {
 static struct {
     bool valid;
     u8 start, hold, ios;
+    /* Version 2: the game's Classic Controller buttons (input_device.h) */
+    bool has_classic_map, l3_listed;
     u64 title;
+    u16 classic_map[EGC_GAMEPAD_BUTTON_COUNT];
 } hint;
 
 /* Auto hold: the game's wish must last this long before the Wiimote turns,
@@ -220,9 +225,27 @@ void input_devices_load_hint(const u8 *d, int len)
         dbglog(DL_HINT, 1, 2, 0);
         return;
     }
-    if (d[4] != 1) {
+    if (d[4] != 1 && d[4] != 2) {
         dbglog(DL_HINT, 1, 3, 0);
         return;
+    }
+    hint.has_classic_map = d[4] == 2 && len > 16;
+    hint.l3_listed = false;
+    if (hint.has_classic_map) {
+        memset(hint.classic_map, 0, sizeof(hint.classic_map));
+        hint.classic_map[EGC_GAMEPAD_BUTTON_GUIDE] = CLASSIC_CTRL_BUTTON_HOME;
+        hint.classic_map[EGC_GAMEPAD_BUTTON_LEFT_STICK] = CLASSIC_CTRL_BUTTON_HOME;
+        for (int i = 17; i + 2 < len && i < 17 + 3 * d[16]; i += 3) {
+            if (d[i] >= EGC_GAMEPAD_BUTTON_COUNT)
+                continue;
+            /* L3 listed: what the map says, in place of HOME (and kept on a
+             * controller with a PS button, below) */
+            if (d[i] == EGC_GAMEPAD_BUTTON_LEFT_STICK && !hint.l3_listed) {
+                hint.l3_listed = true;
+                hint.classic_map[d[i]] = 0;
+            }
+            hint.classic_map[d[i]] |= d[i + 1] << 8 | d[i + 2];
+        }
     }
     hint.start = d[5];
     hint.hold = d[6] <= HINT_HOLD_SIDEWAYS ? d[6] : HINT_HOLD_UPRIGHT;
@@ -795,8 +818,10 @@ bool input_device_report_input(input_device_t *input_device)
         (buttons & input_device->switch_ir_emu_mode_combo) ==
             input_device->switch_ir_emu_mode_combo)
         buttons &= ~input_device->switch_ir_emu_mode_combo;
-    /* L3 is HOME only on controllers without a HOME (PS) button of their own */
-    if (has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE))
+    /* L3 is HOME only on controllers without a HOME (PS) button of their own,
+     * unless the launch hint's map puts it on something */
+    if (has_button(input_device->device, EGC_GAMEPAD_BUTTON_GUIDE) &&
+        !(hint.l3_listed && input_device->hinted))
         buttons &= ~BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
 
     check_l3_turn(input_device, input->gamepad.buttons);
@@ -856,8 +881,9 @@ bool input_device_report_input(input_device_t *input_device)
     } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
         bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
                        input->gamepad.axes,
-                       input_device->n64_layout ? classic_n64_button_map
-                                                : input_mappings.classic_button_map,
+                       (input_device->hinted && hint.has_classic_map) ? hint.classic_map
+                       : input_device->n64_layout                    ? classic_n64_button_map
+                                                                     : input_mappings.classic_button_map,
                        input_mappings.classic_analog_axis_map, &extension_data.classic);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.classic));

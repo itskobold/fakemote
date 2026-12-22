@@ -33,15 +33,25 @@ u64 current_title_id(void);
  * fakemote never writes it. No file (or one that doesn't match the title)
  * means fakemote behaves as it always has. 16 bytes:
  *   0  'F' 'M' 'H' 'T'
- *   4  version: 1
+ *   4  version: 1, or 2 with a button map after these 16 bytes (below)
  *   5  start: HINT_START_*
  *   6  hold of a Wii Remote without an extension: HINT_HOLD_*
  *   7  the IOS it is for (its slot, as IOS_GetVersion() says: 58 for the
  *      emulators WiiFlow starts), 0 for any
  *   8  the title ID it is for (big-endian); with the upper half 0, any
  *      title whose lower half (the game's ID) matches; all 0: any title,
- *      even none (byte 7 should then name the IOS) */
+ *      even none (byte 7 should then name the IOS)
+ * Version 2 goes on with the game's own buttons for a controller shown as a
+ * Classic Controller (WiiFlow's per-game mappings), in place of fakemote's:
+ *   16 n, the number of buttons
+ *   17 n times: the controller's button (EGC_GAMEPAD_BUTTON_*), then the
+ *      Classic Controller buttons it presses (CLASSIC_CTRL_BUTTON_*, a
+ *      big-endian u16)
+ * A button it doesn't list presses nothing, but HOME stays where it is (PS,
+ * or L3 on a controller without one, unless L3 is listed). The sticks are the Classic
+ * Controller's as always. */
 #define HINT_PATH "/shared2/sys/ds4wiibt.hnt"
+#define HINT_MAX_SIZE (17 + 3 * 32)
 enum {
     HINT_START_STOCK,       /* fakemote's own choice (default_extension()) */
     HINT_START_WIIMOTE,     /* a Wii Remote alone */

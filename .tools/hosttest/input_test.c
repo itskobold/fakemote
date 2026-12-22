@@ -607,6 +607,69 @@ int main(void)
         pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER);
         input_device_report_input(p);
         CHECK(!memcmp(n64_r2, last_ext, sizeof(n64_r2)), "R2 is R");
+
+        /* Version 2: the game's own Classic Controller buttons. The ordinary
+         * layout's reports (no hint for NABE) to compare with first. */
+        u8 ord_y[32], ord_none[32], ord_home[32], ord_ab[32];
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_WEST); /* square: y */
+        input_device_report_input(p);
+        memcpy(ord_y, last_ext, sizeof(ord_y));
+        pad.state.gamepad.buttons = 0;
+        input_device_report_input(p);
+        memcpy(ord_none, last_ext, sizeof(ord_none));
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_GUIDE);
+        input_device_report_input(p);
+        memcpy(ord_home, last_ext, sizeof(ord_home));
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_EAST) | BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p); /* circle + cross: a + b */
+        memcpy(ord_ab, last_ext, sizeof(ord_ab));
+        {
+            u8 d[17 + 3 * 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                                 EGC_GAMEPAD_BUTTON_SOUTH, 0, CLASSIC_CTRL_BUTTON_Y,
+                                 EGC_GAMEPAD_BUTTON_TOUCHPAD, CLASSIC_CTRL_BUTTON_A >> 8, CLASSIC_CTRL_BUTTON_A & 0xff,
+                                 EGC_GAMEPAD_BUTTON_TOUCHPAD, 0, CLASSIC_CTRL_BUTTON_B };
+            input_devices_load_hint(d, sizeof(d));
+        }
+        title_now = 0x0001000146434e45ull; /* a new title: the hint read (as at boot) */
+        input_device_resume(p);
+        CHECK(fakes[1].new_extension == WIIMOTE_EXT_CLASSIC, "v2: Classic Controller");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_y, last_ext, sizeof(ord_y)), "v2: cross is y");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_WEST);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_none, last_ext, sizeof(ord_none)), "v2: square, not listed, presses nothing");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_GUIDE);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_home, last_ext, sizeof(ord_home)), "v2: PS is still HOME");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_TOUCHPAD);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_ab, last_ext, sizeof(ord_ab)), "v2: a button listed twice presses both");
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_none, last_ext, sizeof(ord_none)), "v2: L3 not listed, with a PS button: nothing");
+        {
+            u8 d[17 + 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+                             0, 0, 0, 0, 0, 0, 0, 0, 1,
+                             EGC_GAMEPAD_BUTTON_LEFT_STICK, 0, CLASSIC_CTRL_BUTTON_Y };
+            input_devices_load_hint(d, sizeof(d));
+        }
+        title_now = 0x0001000146435045ull;
+        input_device_resume(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_y, last_ext, sizeof(ord_y)), "v2: L3 listed is y, not HOME");
+        {
+            u8 d[17 + 2] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+                             0, 0, 0, 0, 0, 0, 0, 0, 5, EGC_GAMEPAD_BUTTON_SOUTH, 0 };
+            input_devices_load_hint(d, sizeof(d)); /* cut short: no whole entry, nothing read past it */
+        }
+        title_now = 0x0001000146434f45ull;
+        input_device_resume(p);
+        pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
+        input_device_report_input(p);
+        CHECK(!memcmp(ord_none, last_ext, sizeof(ord_none)), "v2 cut short: cross presses nothing");
         pad.state.gamepad.buttons = 0;
         input_device_handle_removed(&pad, NULL);
     }

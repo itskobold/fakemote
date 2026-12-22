@@ -1185,16 +1185,22 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
     return 0;
 }
 
+/* The small files read once at boot (the DS4 list, the launch hint), one after
+ * the other: what they say is copied out, so they share this */
+#define BOOT_FILE_SIZE (4 + 6 * BT_DS4_MAX_LISTED + 32)
+static_assert(BOOT_FILE_SIZE >= HINT_MAX_SIZE, "the launch hint fits");
+static u8 boot_file[BOOT_FILE_SIZE] ATTRIBUTE_ALIGN(32);
+
 static void read_bt_ds4_list(void)
 {
-    static u8 buf[4 + 6 * BT_DS4_MAX_LISTED + 32] ATTRIBUTE_ALIGN(32);
+    u8 *buf = boot_file;
     int fd, ret;
 
     bt_ds4_init();
     fd = os_open(BT_DS4_LIST_PATH, IOS_OPEN_READ);
     if (fd < 0)
         return;
-    ret = os_read(fd, buf, sizeof(buf));
+    ret = os_read(fd, buf, BOOT_FILE_SIZE);
     os_close(fd);
     if (ret > 0)
         bt_ds4_load_list(buf, ret);
@@ -1205,7 +1211,7 @@ static void read_bt_ds4_list(void)
  * answers by now (SYSCONF and the DS4 list were read). */
 static void read_hint(void)
 {
-    static u8 buf[32] ATTRIBUTE_ALIGN(32);
+    u8 *buf = boot_file;
     int fd, ret;
 
     fd = os_open(HINT_PATH, IOS_OPEN_READ);
@@ -1213,7 +1219,7 @@ static void read_hint(void)
         input_devices_load_hint(buf, -1);
         return;
     }
-    ret = os_read(fd, buf, sizeof(buf));
+    ret = os_read(fd, buf, BOOT_FILE_SIZE);
     os_close(fd);
     input_devices_load_hint(buf, ret < 0 ? -1 : ret);
 }
