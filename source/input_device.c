@@ -31,7 +31,6 @@
 
 static const struct {
     u16 wiimote_button_map[EGC_GAMEPAD_BUTTON_COUNT];
-    u8 nunchuk_button_map[EGC_GAMEPAD_BUTTON_COUNT];
     u8 nunchuk_analog_axis_map[EGC_GAMEPAD_AXIS_COUNT];
     u16 classic_button_map[EGC_GAMEPAD_BUTTON_COUNT];
     u8 classic_analog_axis_map[EGC_GAMEPAD_AXIS_COUNT];
@@ -50,10 +49,6 @@ static const struct {
 		[EGC_GAMEPAD_BUTTON_LEFT_STICK] = WIIMOTE_BUTTON_HOME,
 		[EGC_GAMEPAD_BUTTON_GUIDE] = WIIMOTE_BUTTON_HOME,
 		[EGC_GAMEPAD_BUTTON_TOUCHPAD] = WIIMOTE_BUTTON_A,
-	},
-	.nunchuk_button_map = {
-		[EGC_GAMEPAD_BUTTON_LEFT_SHOULDER] = NUNCHUK_BUTTON_C,
-		[EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER] = NUNCHUK_BUTTON_Z,
 	},
 	.nunchuk_analog_axis_map = {
 		[EGC_GAMEPAD_AXIS_LEFTX] = BM_NUNCHUK_ANALOG_AXIS_X,
@@ -128,11 +123,19 @@ static const u16 classic_n64_button_map[EGC_GAMEPAD_BUTTON_COUNT] = {
 static struct {
     bool valid;
     u8 start, hold, ios;
-    /* Version 2: the game's Classic Controller buttons (input_device.h) */
-    bool has_classic_map, l3_listed;
+    bool l3_listed;
+    /* Version 2: the game's Classic Controller buttons, as many entries as it
+     * has whole (input_device.h). Both point into what main() read. */
+    u8 classic_count;
+    const u8 *classic_list;
+    /* Version 3: the Wii Remote's maps, or NULL */
+    const u8 *wiimote_maps;
     u64 title;
-    u16 classic_map[EGC_GAMEPAD_BUTTON_COUNT];
 } hint;
+static_assert(HINT_MAP_BUTTONS == EGC_GAMEPAD_BUTTON_TOUCHPAD + 1, "the maps end at the touchpad");
+static_assert(BIT(HINT_PRESS_Z - 1) == NUNCHUK_BUTTON_Z << 5 &&
+              BIT(HINT_PRESS_C - 1) == NUNCHUK_BUTTON_C << 5 &&
+              !(WIIMOTE_BUTTON_ALL & 3 << 5), "two free bits for Z and C");
 
 /* Auto hold: the game's wish must last this long before the Wiimote turns,
  * so a report mode set for a moment while a scene loads doesn't turn it */
@@ -225,28 +228,24 @@ void input_devices_load_hint(const u8 *d, int len)
         dbglog(DL_HINT, 1, 2, 0);
         return;
     }
-    if (d[4] != 1 && d[4] != 2) {
+    if (d[4] < 1 || d[4] > 3) {
         dbglog(DL_HINT, 1, 3, 0);
         return;
     }
-    hint.has_classic_map = d[4] == 2 && len > 16;
     hint.l3_listed = false;
-    if (hint.has_classic_map) {
-        memset(hint.classic_map, 0, sizeof(hint.classic_map));
-        hint.classic_map[EGC_GAMEPAD_BUTTON_GUIDE] = CLASSIC_CTRL_BUTTON_HOME;
-        hint.classic_map[EGC_GAMEPAD_BUTTON_LEFT_STICK] = CLASSIC_CTRL_BUTTON_HOME;
-        for (int i = 17; i + 2 < len && i < 17 + 3 * d[16]; i += 3) {
-            if (d[i] >= EGC_GAMEPAD_BUTTON_COUNT)
-                continue;
-            /* L3 listed: what the map says, in place of HOME (and kept on a
+    hint.classic_list = NULL;
+    hint.classic_count = 0;
+    hint.wiimote_maps = NULL;
+    if (d[4] >= 2 && len > 16 && d[16]) {
+        hint.classic_list = d + 17;
+        while (hint.classic_count < d[16] && 17 + 3 * hint.classic_count + 2 < len)
+            /* L3 listed: what the list says, in place of HOME (and kept on a
              * controller with a PS button, below) */
-            if (d[i] == EGC_GAMEPAD_BUTTON_LEFT_STICK && !hint.l3_listed) {
+            if (hint.classic_list[3 * hint.classic_count++] == EGC_GAMEPAD_BUTTON_LEFT_STICK)
                 hint.l3_listed = true;
-                hint.classic_map[d[i]] = 0;
-            }
-            hint.classic_map[d[i]] |= d[i + 1] << 8 | d[i + 2];
-        }
     }
+    if (d[4] == 3 && len >= 17 + 3 * d[16] + HINT_WIIMOTE_MAPS * HINT_MAP_BUTTONS)
+        hint.wiimote_maps = d + 17 + 3 * d[16];
     hint.start = d[5];
     hint.hold = d[6] <= HINT_HOLD_SIDEWAYS ? d[6] : HINT_HOLD_UPRIGHT;
     hint.ios = d[7];
@@ -717,6 +716,33 @@ void input_device_speaker_data(input_device_t *input_device, const s16 *samples,
         bt_ds4_speaker_data(input_device->device, samples, n, rate);
 }
 
+/* The Classic Controller buttons the hint's list presses. HOME stays on PS and
+ * L3, unless L3 is listed. */
+static u16 hint_classic(u32 buttons)
+{
+    u16 pressed = 0;
+
+    if (buttons & (BIT(EGC_GAMEPAD_BUTTON_GUIDE) |
+                   (hint.l3_listed ? 0 : BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK))))
+        pressed = CLASSIC_CTRL_BUTTON_HOME;
+    for (const u8 *e = hint.classic_list, *end = e + 3 * hint.classic_count; e < end; e += 3)
+        if (e[0] < EGC_GAMEPAD_BUTTON_COUNT && buttons & BIT(e[0]))
+            pressed |= e[1] << 8 | e[2];
+    return pressed;
+}
+
+/* The Wii Remote buttons (and Z and C, HINT_PRESS_*) one of the hint's maps presses */
+static u16 hint_wiimote(u32 buttons, int which)
+{
+    const u8 *map = hint.wiimote_maps + which * HINT_MAP_BUTTONS;
+    u16 pressed = 0;
+
+    for (int i = 0; i < HINT_MAP_BUTTONS; i++)
+        if (buttons & BIT(i) && map[i] >= 1 && map[i] <= 16)
+            pressed |= BIT(map[i] - 1);
+    return pressed;
+}
+
 /* L3 alone, on a hinted title with a Wii Remote without an extension, turns it
  * between upright and sideways for the rest of the title (the hold is then
  * the player's, not the game's). L3 has no other use on a controller with a
@@ -779,6 +805,7 @@ bool input_device_report_input(input_device_t *input_device)
     fake_wiimote_t *wiimote = input_device->assigned_wiimote;
     u32 buttons = input->gamepad.buttons;
     u16 wiimote_buttons = 0;
+    u16 ext_buttons = 0; /* the Classic Controller's or the Nunchuk's */
     union wiimote_extension_data_t extension_data;
     struct ir_dot_t ir_dots[IR_MAX_DOTS];
     enum bm_ir_emulation_mode_e ir_emu_mode;
@@ -828,7 +855,27 @@ bool input_device_report_input(input_device_t *input_device)
     check_auto_hold(input_device, wiimote);
     sideways = input_device->sideways && input_device->extension == WIIMOTE_EXT_NONE;
 
-    if (input_device->extension != WIIMOTE_EXT_CLASSIC) {
+    if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
+        if (input_device->hinted && hint.classic_list)
+            ext_buttons = hint_classic(buttons);
+        else
+            bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons,
+                           input_device->n64_layout ? classic_n64_button_map
+                                                    : input_mappings.classic_button_map,
+                           &ext_buttons);
+    } else if (input_device->hinted && hint.wiimote_maps) {
+        wiimote_buttons = hint_wiimote(buttons,
+                                       input_device->extension == WIIMOTE_EXT_NUNCHUK
+                                           ? HINT_MAP_NUNCHUK
+                                       : sideways ? HINT_MAP_SIDEWAYS
+                                                  : HINT_MAP_UPRIGHT);
+        ext_buttons = wiimote_buttons >> 5 & (NUNCHUK_BUTTON_C | NUNCHUK_BUTTON_Z);
+        wiimote_buttons &= WIIMOTE_BUTTON_ALL;
+    } else {
+        if (buttons & BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER))
+            ext_buttons = NUNCHUK_BUTTON_C;
+        if (buttons & BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER))
+            ext_buttons |= NUNCHUK_BUTTON_Z;
         bm_map_wiimote(EGC_GAMEPAD_BUTTON_COUNT, buttons,
                        sideways ? wiimote_sideways_button_map : input_mappings.wiimote_button_map,
                        &wiimote_buttons);
@@ -873,17 +920,12 @@ bool input_device_report_input(input_device_t *input_device)
     if (input_device->extension == WIIMOTE_EXT_NONE) {
         fake_wiimote_report_input(wiimote, wiimote_buttons);
     } else if (input_device->extension == WIIMOTE_EXT_NUNCHUK) {
-        bm_map_nunchuk(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
-                       input->gamepad.axes, 0, 0, 0, input_mappings.nunchuk_button_map,
+        bm_map_nunchuk(ext_buttons, EGC_GAMEPAD_AXIS_COUNT, input->gamepad.axes, 0, 0, 0,
                        input_mappings.nunchuk_analog_axis_map, &extension_data.nunchuk);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.nunchuk));
     } else if (input_device->extension == WIIMOTE_EXT_CLASSIC) {
-        bm_map_classic(EGC_GAMEPAD_BUTTON_COUNT, buttons, EGC_GAMEPAD_AXIS_COUNT,
-                       input->gamepad.axes,
-                       (input_device->hinted && hint.has_classic_map) ? hint.classic_map
-                       : input_device->n64_layout                    ? classic_n64_button_map
-                                                                     : input_mappings.classic_button_map,
+        bm_map_classic(ext_buttons, EGC_GAMEPAD_AXIS_COUNT, input->gamepad.axes,
                        input_mappings.classic_analog_axis_map, &extension_data.classic);
         fake_wiimote_report_input_ext(wiimote, wiimote_buttons, &extension_data,
                                       sizeof(extension_data.classic));

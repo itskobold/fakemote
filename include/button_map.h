@@ -51,18 +51,17 @@ void bm_map_wiimote(
 
 void bm_map_nunchuk(
     /* Inputs */
-    int num_buttons, u32 buttons, int num_analog_axis, const s16 *analog_axis, u16 ax, u16 ay,
-    u16 az,
+    u8 nunchuk_buttons, int num_analog_axis, const s16 *analog_axis, u16 ax, u16 ay, u16 az,
     /* Mapping tables */
-    const u8 *nunchuk_button_map, const u8 *nunchuk_analog_axis_map,
+    const u8 *nunchuk_analog_axis_map,
     /* Outputs */
     struct wiimote_extension_data_format_nunchuk_t *nunchuk);
 
 void bm_map_classic(
     /* Inputs */
-    int num_buttons, u32 buttons, int num_analog_axis, const s16 *analog_axis,
+    u16 classic_buttons, int num_analog_axis, const s16 *analog_axis,
     /* Mapping tables */
-    const u16 *classic_button_map, const u8 *classic_analog_axis_map,
+    const u8 *classic_analog_axis_map,
     /* Outputs */
     struct wiimote_extension_data_format_classic_t *classic);
 

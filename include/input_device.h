@@ -33,7 +33,7 @@ u64 current_title_id(void);
  * fakemote never writes it. No file (or one that doesn't match the title)
  * means fakemote behaves as it always has. 16 bytes:
  *   0  'F' 'M' 'H' 'T'
- *   4  version: 1, or 2 with a button map after these 16 bytes (below)
+ *   4  version: 1, or 2 or 3 with button maps after these 16 bytes (below)
  *   5  start: HINT_START_*
  *   6  hold of a Wii Remote without an extension: HINT_HOLD_*
  *   7  the IOS it is for (its slot, as IOS_GetVersion() says: 58 for the
@@ -49,9 +49,25 @@ u64 current_title_id(void);
  *      big-endian u16)
  * A button it doesn't list presses nothing, but HOME stays where it is (PS,
  * or L3 on a controller without one, unless L3 is listed). The sticks are the Classic
- * Controller's as always. */
+ * Controller's as always. With n 0 the Classic Controller keeps fakemote's map.
+ * Version 3 goes on after version 2's list with the game's own buttons for a
+ * controller shown as a Wii Remote: HINT_WIIMOTE_MAPS maps, in the order of
+ * HINT_MAP_*, of HINT_MAP_BUTTONS bytes, one for each EGC_GAMEPAD_BUTTON_*. Each
+ * says what it presses: 0 nothing, else 1 + the bit of the WIIMOTE_BUTTON_* (the
+ * Remote's own, however it's held), or HINT_PRESS_Z or HINT_PRESS_C. */
 #define HINT_PATH "/shared2/sys/ds4wiibt.hnt"
-#define HINT_MAX_SIZE (17 + 3 * 32)
+#define HINT_MAP_BUTTONS  21 /* up to EGC_GAMEPAD_BUTTON_TOUCHPAD */
+#define HINT_WIIMOTE_MAPS 3
+#define HINT_LIST_MAX     32
+#define HINT_MAX_SIZE     (17 + 3 * HINT_LIST_MAX + HINT_WIIMOTE_MAPS * HINT_MAP_BUTTONS)
+enum {
+    HINT_MAP_UPRIGHT,  /* a Wii Remote alone */
+    HINT_MAP_SIDEWAYS, /* the same, held sideways */
+    HINT_MAP_NUNCHUK,  /* with a Nunchuk */
+};
+/* Two bits WIIMOTE_BUTTON_ALL leaves out stand for the Nunchuk's buttons */
+#define HINT_PRESS_Z 6
+#define HINT_PRESS_C 7
 enum {
     HINT_START_STOCK,       /* fakemote's own choice (default_extension()) */
     HINT_START_WIIMOTE,     /* a Wii Remote alone */
@@ -64,7 +80,8 @@ enum {
     HINT_HOLD_UPRIGHT,
     HINT_HOLD_SIDEWAYS,
 };
-/* main() hands over what it read (len < 0: no file) */
+/* main() hands over what it read (len < 0: no file). The maps are used where
+ * they are: data must stay as it is */
 void input_devices_load_hint(const u8 *data, int len);
 void input_devices_tick(void);
 

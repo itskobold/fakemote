@@ -1186,9 +1186,10 @@ static int patch_conf_bt_dinf(u8 conf_buffer[static CONF_SIZE])
 }
 
 /* The small files read once at boot (the DS4 list, the launch hint), one after
- * the other: what they say is copied out, so they share this */
-#define BOOT_FILE_SIZE (4 + 6 * BT_DS4_MAX_LISTED + 32)
-static_assert(BOOT_FILE_SIZE >= HINT_MAX_SIZE, "the launch hint fits");
+ * the other: the list is copied out, so they share this. The hint, read last,
+ * stays here (input_device.c reads its maps from it) */
+#define BOOT_FILE_SIZE HINT_MAX_SIZE
+static_assert(BOOT_FILE_SIZE >= 4 + 6 * BT_DS4_MAX_LISTED + 32, "the DS4 list fits");
 static u8 boot_file[BOOT_FILE_SIZE] ATTRIBUTE_ALIGN(32);
 
 static void read_bt_ds4_list(void)

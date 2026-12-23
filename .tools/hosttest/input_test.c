@@ -67,7 +67,7 @@ bool fake_wiimote_reporting(const fake_wiimote_t *w) { (void)w; return game_repo
 
 static void load_hint(u8 start, u8 hold, u8 ios, u64 title)
 {
-    u8 d[16] = { 'F', 'M', 'H', 'T', 1, start, hold, ios };
+    static u8 d[16]; memcpy(d, (u8[8]){ 'F', 'M', 'H', 'T', 1, start, hold, ios }, 8);
     for (int i = 0; i < 8; i++)
         d[8 + i] = title >> (56 - 8 * i);
     input_devices_load_hint(d, sizeof(d));
@@ -624,7 +624,7 @@ int main(void)
         input_device_report_input(p); /* circle + cross: a + b */
         memcpy(ord_ab, last_ext, sizeof(ord_ab));
         {
-            u8 d[17 + 3 * 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+            static u8 d[17 + 3 * 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
                                  0, 0, 0, 0, 0, 0, 0, 0, 3,
                                  EGC_GAMEPAD_BUTTON_SOUTH, 0, CLASSIC_CTRL_BUTTON_Y,
                                  EGC_GAMEPAD_BUTTON_TOUCHPAD, CLASSIC_CTRL_BUTTON_A >> 8, CLASSIC_CTRL_BUTTON_A & 0xff,
@@ -650,7 +650,7 @@ int main(void)
         input_device_report_input(p);
         CHECK(!memcmp(ord_none, last_ext, sizeof(ord_none)), "v2: L3 not listed, with a PS button: nothing");
         {
-            u8 d[17 + 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+            static u8 d[17 + 3] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
                              0, 0, 0, 0, 0, 0, 0, 0, 1,
                              EGC_GAMEPAD_BUTTON_LEFT_STICK, 0, CLASSIC_CTRL_BUTTON_Y };
             input_devices_load_hint(d, sizeof(d));
@@ -661,7 +661,7 @@ int main(void)
         input_device_report_input(p);
         CHECK(!memcmp(ord_y, last_ext, sizeof(ord_y)), "v2: L3 listed is y, not HOME");
         {
-            u8 d[17 + 2] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
+            static u8 d[17 + 2] = { 'F', 'M', 'H', 'T', 2, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT, 0,
                              0, 0, 0, 0, 0, 0, 0, 0, 5, EGC_GAMEPAD_BUTTON_SOUTH, 0 };
             input_devices_load_hint(d, sizeof(d)); /* cut short: no whole entry, nothing read past it */
         }
@@ -670,6 +670,62 @@ int main(void)
         pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_SOUTH);
         input_device_report_input(p);
         CHECK(!memcmp(ord_none, last_ext, sizeof(ord_none)), "v2 cut short: cross presses nothing");
+        /* Version 3: the Wii Remote's own maps too */
+        {
+            static u8 d[17 + 3 + 63] = { 'F', 'M', 'H', 'T', 3, HINT_START_NUNCHUK, HINT_HOLD_UPRIGHT, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 0, 1, EGC_GAMEPAD_BUTTON_SOUTH, 0, CLASSIC_CTRL_BUTTON_Y };
+            u8 *m = d + 20;
+            m[21 * HINT_MAP_NUNCHUK + EGC_GAMEPAD_BUTTON_LEFT_PADDLE1] = HINT_PRESS_Z;
+            m[21 * HINT_MAP_NUNCHUK + EGC_GAMEPAD_BUTTON_SOUTH] = HINT_PRESS_C;
+            m[21 * HINT_MAP_NUNCHUK + EGC_GAMEPAD_BUTTON_EAST] = 4;     /* A */
+            m[21 * HINT_MAP_NUNCHUK + EGC_GAMEPAD_BUTTON_TOUCHPAD] = 13; /* + */
+            m[21 * HINT_MAP_UPRIGHT + EGC_GAMEPAD_BUTTON_SOUTH] = 3;    /* B */
+            m[21 * HINT_MAP_SIDEWAYS + EGC_GAMEPAD_BUTTON_SOUTH] = 2;   /* 1 */
+            title_now = 0x0001000152535045ull; /* first what stock C and Z look like */
+            input_devices_load_hint(NULL, -1);
+            input_device_resume(p);
+            CHECK(fakes[1].new_extension == WIIMOTE_EXT_NUNCHUK, "(setup) Nunchuk");
+            u8 sz[32], sc[32], sn[32];
+            pad.state.gamepad.buttons = 0; input_device_report_input(p); memcpy(sn, last_ext, 32);
+            pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER); input_device_report_input(p); memcpy(sz, last_ext, 32);
+            pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER); input_device_report_input(p); memcpy(sc, last_ext, 32);
+            CHECK(memcmp(sn, sz, 32) && memcmp(sn, sc, 32) && memcmp(sz, sc, 32), "stock: R1 and L1 press different Nunchuk buttons");
+            input_devices_load_hint(d, sizeof(d));
+            title_now = 0x0001000152535046ull;
+            input_device_resume(p);
+#define PRESS(b) (pad.state.gamepad.buttons = BIT(EGC_GAMEPAD_BUTTON_##b), input_device_report_input(p))
+            PRESS(LEFT_PADDLE1);
+            CHECK(!memcmp(sz, last_ext, 32) && !fakes[1].buttons, "v3 Nunchuk: L2 is Z, and no Remote button");
+            PRESS(SOUTH);
+            CHECK(!memcmp(sc, last_ext, 32) && !fakes[1].buttons, "v3 Nunchuk: cross is C");
+            PRESS(EAST);
+            CHECK(!memcmp(sn, last_ext, 32) && fakes[1].buttons == WIIMOTE_BUTTON_A, "v3 Nunchuk: circle is A");
+            PRESS(TOUCHPAD);
+            CHECK(fakes[1].buttons == WIIMOTE_BUTTON_PLUS, "v3: the last button of a map");
+            PRESS(LEFT_SHOULDER);
+            CHECK(!memcmp(sn, last_ext, 32) && !fakes[1].buttons, "v3 Nunchuk: L1, on nothing, presses nothing");
+            pad.state.gamepad.buttons = 0; input_device_report_input(p);
+            d[5] = HINT_START_WIIMOTE;
+            input_devices_load_hint(d, sizeof(d)); title_now++; input_device_resume(p);
+            PRESS(SOUTH);
+            CHECK(fakes[1].buttons == WIIMOTE_BUTTON_B, "v3 upright: cross is B");
+            d[6] = HINT_HOLD_SIDEWAYS;
+            input_devices_load_hint(d, sizeof(d)); title_now++; input_device_resume(p);
+            PRESS(SOUTH);
+            CHECK(fakes[1].buttons == WIIMOTE_BUTTON_ONE, "v3 sideways: cross is 1");
+            d[5] = HINT_START_CLASSIC;
+            input_devices_load_hint(d, sizeof(d)); title_now++; input_device_resume(p);
+            PRESS(SOUTH);
+            CHECK(!memcmp(ord_y, last_ext, sizeof(ord_y)), "v3: the Classic list still works");
+            input_devices_load_hint(d, sizeof(d) - 1); d[5] = HINT_START_WIIMOTE; d[6] = HINT_HOLD_UPRIGHT;
+            input_devices_load_hint(d, sizeof(d) - 1); title_now++; input_device_resume(p);
+            PRESS(SOUTH);
+            CHECK(fakes[1].buttons == WIIMOTE_BUTTON_A, "v3 cut short: fakemote's own map");
+            static u8 z[17 + 63] = { 'F', 'M', 'H', 'T', 3, HINT_START_CLASSIC, HINT_HOLD_UPRIGHT };
+            input_devices_load_hint(z, sizeof(z)); title_now++; input_device_resume(p);
+            PRESS(WEST);
+            CHECK(!memcmp(ord_y, last_ext, sizeof(ord_y)), "v3 with an empty list: fakemote's Classic map");
+        }
         pad.state.gamepad.buttons = 0;
         input_device_handle_removed(&pad, NULL);
     }
