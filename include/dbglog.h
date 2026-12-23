@@ -6,7 +6,11 @@
 /* A small ring of events, to diagnose Bluetooth DS4 and fake Wiimote problems
  * on the console. Holding Share + Options on any controller (USB or Bluetooth)
  * saves it to the NAND (a DS4's light bar flashes green, red if it failed), and
- * ds4pair copies it to the SD card. tools/dbglog.py decodes it. */
+ * ds4pair copies it to the SD card. tools/dbglog.py decodes it.
+ *
+ * Off by default: only the events in memory. It is saved if its file is there,
+ * and fakemote never makes it: WiiFlow does, with logging=yes under [DEBUG] in
+ * wiiflow_lite.ini, and deletes it with logging=no. */
 #define DBGLOG_PATH "/shared2/sys/ds4wiibt.log"
 
 enum {
@@ -117,7 +121,7 @@ enum {
 };
 
 /* Bumped with each build put on the card: the log says which one ran */
-#define FAKEMOTE_VERSION 59
+#define FAKEMOTE_VERSION 60
 
 void dbglog(u8 code, u8 a, u16 b, u16 c);
 /* Counts the periodic timer's 5 ms ticks; returns the count */
@@ -131,8 +135,6 @@ enum {
     DLN_COUNT
 };
 void dbglog_note(u8 idx, u16 val);
-/* Called once by main() at start: creates the file if it doesn't exist */
-void dbglog_create_file(void);
 /* Saves the log to the NAND: returns the os_write() result. The write is
  * synchronous, from the OH1 hook (the Share + Options combo): Bluetooth traffic
  * stops for as long as it takes (tens of ms), which a game can notice. It's a

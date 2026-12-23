@@ -1259,8 +1259,6 @@ static int init(void)
     /* Bluetooth DS4s paired with ds4pair */
     read_bt_ds4_list();
 
-    dbglog_create_file();
-    /* After the log is up, so what it found is logged */
     read_hint();
 #ifdef FAKEMOTE_STATIC_HOOKS
     dbglog(DL_VERSION, FAKEMOTE_VERSION, 1, 0);

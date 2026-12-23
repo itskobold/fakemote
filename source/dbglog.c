@@ -71,25 +71,6 @@ u32 dbglog_tick(void)
     return ++ticks;
 }
 
-void dbglog_create_file(void)
-{
-    /* ISFS CreateFile: owner, group, path, permissions (read+write for all) */
-    static struct {
-        u32 owner;
-        u16 group;
-        char path[64];
-        u8 perm[3];
-        u8 attributes;
-        u8 pad[2];
-    } attr ATTRIBUTE_ALIGN(32) = { .path = DBGLOG_PATH, .perm = { 3, 3, 3 } };
-    int fd = os_open("/dev/fs", 0);
-
-    if (fd < 0)
-        return;
-    os_ioctl(fd, 9, &attr, sizeof(attr), NULL, 0); /* fails harmlessly if it exists */
-    os_close(fd);
-}
-
 /* A log worth keeping (the save combo's, a sound's, a crash's) is marked in its
  * saves count until PairMyDS4 copies it. Routine saves (a DS4 connecting, 20 s
  * in) don't overwrite one, unless this session wrote it: going back to the
