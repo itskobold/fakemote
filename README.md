@@ -52,8 +52,10 @@ tools/friiv_ios.py IOS58-64-v6175.wad build/Release/FAKEMOTE-friiv.app --slot 20
 ```
 The [Friivolution](https://github.com/itskobold/friivolution_fork) and
 [Nintendont](https://github.com/itskobold/Nintendont) forks use slot 200 when it's
-installed. Under Nintendont, a controller starts with the Classic Controller. Known
-limitation: a Bluetooth DS4 doesn't control GameCube games in Nintendont yet.
+installed. Under Nintendont, a controller starts with the Classic Controller, so a Bluetooth
+DS4 plays GameCube games as one. This needs that Nintendont fork: the original doesn't write
+its Bluetooth requests back from the cache before fakemote reads them, and no controller
+connects.
 
 ## Usage
 - You can install [Priiloader](https://wii.hacks.guide/priiloader.html) and change the IOS slot to use when running System Menu and disc games:
